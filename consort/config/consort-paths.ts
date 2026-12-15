@@ -215,6 +215,12 @@ export const acJson = (tdd: string, f: string, s: string, ac: string): string =>
 export const storyTestListJson = (tdd: string, f: string, s: string): string =>
   join(storyResolved(tdd, f, s), "test-list-per-story.json");
 export const storyPlanJson = (tdd: string, f: string, s: string): string => join(storyResolved(tdd, f, s), "plan.json");
+/** A durable per-story revision brief the fan-out analysts read. The reopen-to-test-strategist writes
+ *  the human's revision constraint here (NOT only to the one-shot role handback, which is consumed +
+ *  deleted before the test-strategist runs the fan-out), so the per-kind analysts — not just the
+ *  supervisor — re-author WITH the constraint. Cleared on the next reopen's reset; absent otherwise. */
+export const analystRevisionBriefFile = (tdd: string, f: string, s: string): string =>
+  join(storyResolved(tdd, f, s), ".analyst-revision.md");
 /** Per-story IA coverage marker (the IA analogue of per-AC architectural_notes):
  *  written when a story's surfaces have been reconciled into ia.md — by a live
  *  ux-designer `ia` turn (a feature's first UI story) or deterministically by
@@ -370,6 +376,26 @@ export function readAcLayer(tdd: string, f: string, acId: string): AcLayer | und
     }
   }
   return undefined;
+}
+
+/** True when an E2E (UI) AC is EXEMPT from the browser-e2e requirement because the architect declared
+ *  its outcome a pure component-presentation with no satisfiable full-journey e2e (a global empty/zero-
+ *  state): a non-empty `e2e_exempt_reason` on its acs/<AC>.json. checkE2ECoverage + the fan-out
+ *  client-on-E2E spec rule skip an exempt AC (it is covered by component tests, not a browser e2e). */
+export function readAcE2eExempt(tdd: string, f: string, acId: string): boolean {
+  const stories = storiesDir(tdd, f);
+  if (!fs.existsSync(stories)) return false;
+  for (const s of fs.readdirSync(stories)) {
+    const file = acJson(tdd, f, s, acId);
+    if (!fs.existsSync(file)) continue;
+    try {
+      const ac = JSON.parse(fs.readFileSync(file, "utf8")) as { e2e_exempt_reason?: unknown };
+      if (typeof ac.e2e_exempt_reason === "string" && ac.e2e_exempt_reason.trim().length > 0) return true;
+    } catch {
+      /* treat malformed as not exempt */
+    }
+  }
+  return false;
 }
 
 /** Read an AC's `architectural_notes` (the Architect Reviewer's distinctive

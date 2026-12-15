@@ -152,6 +152,27 @@ java_raw()     { { java -version 2>&1; } || true; }
 java_works()   { printf '%s' "$1" | grep -qiE 'version|openjdk'; }
 java_version() { printf '%s' "$1" | sed -nE 's/.*"([0-9][^"]*)".*/\1/p' | head -1; }
 
+# What this is + what it will download — printed FIRST, so you are not dropped into
+# a bare prerequisite scan with no account of the tool or the installs (direct
+# onboarding feedback: say what Consort is and what the setup needs, up front).
+cat <<EOF
+${BLUE}Consort${NC} — a spec-first, test-driven agent toolkit for building applications on a real
+Lakebase database (Databricks' serverless Postgres, not the Delta lakehouse). It drives AI
+role-agents through a spec/design lane and a TDD build lane against a live copy-on-write
+database branch, with human approval gates. You run it from your terminal via Claude Code
+or GitHub Copilot.
+
+This one-time setup CHECKS your machine and OFFERS to install what's missing — nothing is
+installed without your OK (or pass --yes to auto-install, --check-only to just report):
+  • Node 20+ and Python 3.10+          — required
+  • GitHub CLI + Databricks CLI        — required (you authenticate these yourself)
+  • JDK 17+, uv, Unity Gateway         — optional; only some project types/paths need them
+  • the Consort plugin for your coding agent, and a one-time toolkit download (cached)
+
+No database is touched here — you choose a Lakebase workspace later, at /consort:start.
+EOF
+echo
+
 echo -e "${BLUE}consort bootstrap: checking prerequisites${NC}"
 echo
 
@@ -285,6 +306,25 @@ else
   offer_brew_install "Databricks CLI" "databricks/tap/databricks" "https://docs.databricks.com/dev-tools/cli/install.html" || MISSING=$((MISSING+1))
 fi
 
+# ug (Unity Gateway): launches the coding agents THROUGH Databricks (`ug claude`,
+# `ug copilot`) — the way Consort drives on a Databricks machine. Installed as a
+# uv tool (needs uv, checked above). ADVISORY, not a blocker: the bare
+# `claude` / `copilot` CLIs still work without it.
+UG_INSTALL="uv tool install git+https://github.com/databricks/unity-gateway"
+if have ug; then
+  echo -e "  ${GREEN}✓${NC} Unity Gateway (ug)"
+else
+  echo -e "  ${YELLOW}!${NC} Unity Gateway (ug) not found (launches agents through Databricks: ug claude / ug copilot)"
+  if have uv; then
+    if confirm "  Install Unity Gateway via '$UG_INSTALL'?"; then
+      $UG_INSTALL || true
+    fi
+  else
+    echo -e "    ${YELLOW}→ needs uv first (see above), then: $UG_INSTALL${NC}"
+  fi
+  have ug || ADVISORIES+=("Unity Gateway (ug) is not on PATH — install: $UG_INSTALL (or use the bare claude/copilot CLIs).")
+fi
+
 echo
 if [ "$MISSING" -gt 0 ]; then
   echo -e "${YELLOW}$MISSING required tool(s) still missing. Install them (see above), then re-run.${NC}"
@@ -324,29 +364,38 @@ fi
 # owns the cache layout), registry-first. Always returns 0: every failure is a
 # hint, never a bootstrap failure.
 prewarm_toolkit() {
-  local CONSORT_ROOT LK KIT_VER SCM_VER
-  # `|| true` INSIDE the substitution: a missing cache dir makes ls exit 1, and
-  # under pipefail that would abort the script (the fresh-install case!).
-  CONSORT_ROOT="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/dist 2>/dev/null | sort -V | tail -1 | sed 's#/dist$##' || true)"
-  # The lk shim ships with the SUBSTRATE package, not the kit's templates: in an
-  # installed plugin it lives under node_modules (the kit bundles scm-utils as a
-  # dependency; consort's own templates/project/common/scripts has NO lk).
-  LK="$CONSORT_ROOT/node_modules/@databricks-solutions/lakebase-scm-utils/templates/project/common/scripts/lk"
-  if [ -z "$CONSORT_ROOT" ] || [ ! -f "$LK" ]; then return 0; fi
-  KIT_VER="$(node -p "require('$CONSORT_ROOT/.claude-plugin/plugin.json').version" 2>/dev/null || true)"
-  SCM_VER="$(node -e 'const s=((require(process.argv[1]).dependencies)||{})["@databricks-solutions/lakebase-scm-utils"]||"";const m=s.match(/#v?(\d+\.\d+\.\d+)\b/)||s.match(/^v?(\d+\.\d+\.\d+)$/);process.stdout.write(m?m[1]:"")' "$CONSORT_ROOT/package.json" 2>/dev/null || true)"
-  if [ -z "$KIT_VER" ] || [ -z "$SCM_VER" ]; then
-    echo -e "  ${YELLOW}!${NC} Could not read the plugin's kit/substrate versions; /consort:start installs the toolkit on demand."
+  local PLUGIN_DIR CONSORT_ROOT LK KIT_VER SCM_VER
+  # Find the installed plugin CHECKOUT (source-only: it ships scripts/ + .claude-plugin,
+  # never a built dist/). Pick the NEWEST cached install that CARRIES the resolver, so an
+  # older pre-resolver install never shadows it. `|| true` INSIDE the substitution: a
+  # missing cache dir makes ls exit 1, and under pipefail that would abort the script.
+  PLUGIN_DIR="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/ 2>/dev/null | sort -rV | while IFS= read -r d; do d="${d%/}"; [ -f "$d/scripts/resolve-consort-root.sh" ] && { printf '%s\n' "$d"; break; }; done || true)"
+  if [ -z "$PLUGIN_DIR" ] || [ ! -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ]; then return 0; fi
+  KIT_VER="$(node -p "require('$PLUGIN_DIR/.claude-plugin/plugin.json').version" 2>/dev/null || true)"
+  if [ -z "$KIT_VER" ]; then
+    echo -e "  ${YELLOW}!${NC} Could not read the plugin's kit version; /consort:start installs the toolkit on demand."
     return 0
   fi
-  echo "  Pre-downloading the Consort toolkit (kit v$KIT_VER + substrate v$SCM_VER), one-time…"
-  if LAKEBASE_KIT_PACKAGE="@databricks-solutions/consort" \
-     LAKEBASE_KIT_REF="v$KIT_VER" LAKEBASE_SCM_UTILS_REF="v$SCM_VER" \
-     bash "$LK" --warm; then
-    echo -e "  ${GREEN}✓${NC} Toolkit cached - a first project's setup skips the toolkit download"
-  else
+  echo "  Pre-downloading the Consort toolkit (kit v$KIT_VER), one-time…"
+  # Resolving the kit fetches + caches it from the npm package into the shared
+  # version-keyed cache (this IS the kit pre-warm), pulling the substrate (scm-utils)
+  # in alongside it as a dependency. One code path owns the cache layout.
+  CONSORT_ROOT="$(CONSORT_PLUGIN_DIR="$PLUGIN_DIR" bash "$PLUGIN_DIR/scripts/resolve-consort-root.sh" 2>/dev/null || true)"
+  if [ -z "$CONSORT_ROOT" ] || [ ! -d "$CONSORT_ROOT/dist" ]; then
     echo -e "  ${YELLOW}!${NC} Toolkit pre-download failed; /consort:start installs it on demand (no action needed)."
+    return 0
   fi
+  # Warm the substrate's OWN version-keyed cache slot too (a project's ./scripts/lk
+  # resolves scm-utils under its own slot, keyed by LAKEBASE_SCM_UTILS_REF), via the lk
+  # shipped alongside the resolved kit in the cache.
+  LK="$(dirname "$CONSORT_ROOT")/lakebase-scm-utils/templates/project/common/scripts/lk"
+  SCM_VER="$(node -e 'const s=((require(process.argv[1]).dependencies)||{})["@databricks-solutions/lakebase-scm-utils"]||"";const m=s.match(/#v?(\d+\.\d+\.\d+)\b/)||s.match(/^v?(\d+\.\d+\.\d+)$/);process.stdout.write(m?m[1]:"")' "$CONSORT_ROOT/package.json" 2>/dev/null || true)"
+  if [ -f "$LK" ] && [ -n "$SCM_VER" ]; then
+    LAKEBASE_KIT_PACKAGE="@databricks-solutions/consort" \
+      LAKEBASE_KIT_REF="v$KIT_VER" LAKEBASE_SCM_UTILS_REF="v$SCM_VER" \
+      bash "$LK" --warm >/dev/null 2>&1 || true
+  fi
+  echo -e "  ${GREEN}✓${NC} Toolkit cached - a first project's setup skips the toolkit download"
 }
 
 echo
@@ -389,10 +438,71 @@ else
   echo "    claude plugin install consort@databricks-solutions   # or: plugin update if already installed"
 fi
 
+# --- Install the Consort plugin for GitHub Copilot CLI ------------------------
+# Mirror of the Claude plugin install above, for the `copilot` executor. Unlike
+# Claude's marketplace, the Copilot plugin is a LOCAL-PATH install (gh/copilot
+# caches the skill + agents at install time, so re-run this after editing them).
+# Resolve the plugin dir from THIS script's location (a consort checkout); a
+# curl|bash run has no checkout, so fall back to a hint. Optional + best-effort:
+# only offered when a Copilot CLI is present, and never a bootstrap failure.
+echo
+COPILOT_CLI=""
+if have copilot; then COPILOT_CLI="copilot"
+elif have gh && gh copilot --help >/dev/null 2>&1; then COPILOT_CLI="gh copilot"; fi
+if [ -n "$COPILOT_CLI" ]; then
+  # Install via the Consort MARKETPLACE (the GitHub repo's .github/plugin/marketplace.json),
+  # symmetric with the Claude marketplace and NON-deprecated (the Copilot CLI is phasing out
+  # direct repo/URL/local-path installs in favor of plugin@marketplace). Works over curl|bash with
+  # no checkout and no npm: Copilot fetches the plugin from the repo.
+  COPILOT_HINT="$COPILOT_CLI plugin marketplace add databricks-solutions/consort && $COPILOT_CLI plugin install consort@databricks-solutions"
+  if [ "$CHECK_ONLY" = true ]; then
+    if $COPILOT_CLI plugin list 2>/dev/null | grep -qi consort; then
+      echo -e "  ${GREEN}✓${NC} Consort Copilot plugin installed"
+    else
+      echo -e "  ${YELLOW}!${NC} Consort Copilot plugin not installed (re-run without --check-only to install it)"
+    fi
+  elif confirm "Install the Consort plugin for GitHub Copilot CLI (from the marketplace)?"; then
+    # Add-or-refresh the Consort marketplace so install/update sees the newest version.
+    $COPILOT_CLI plugin marketplace add databricks-solutions/consort >/dev/null 2>&1 \
+      || $COPILOT_CLI plugin marketplace update databricks-solutions >/dev/null 2>&1 || true
+    if $COPILOT_CLI plugin list 2>/dev/null | grep -qi consort; then
+      # Already installed: `plugin install` does NOT upgrade in place, so a re-run of
+      # bootstrap would otherwise leave an older plugin (a stale cached skill/agents)
+      # as-is. `plugin update` fetches + installs the latest for a previously-installed
+      # plugin — this is what moves it forward (mirrors the Claude block above).
+      if $COPILOT_CLI plugin update consort@databricks-solutions; then
+        echo -e "  ${GREEN}✓${NC} Consort Copilot plugin updated to the latest release"
+      else
+        echo -e "  ${YELLOW}!${NC} Copilot plugin update failed. Retry: $COPILOT_CLI plugin update consort@databricks-solutions"
+      fi
+    elif $COPILOT_CLI plugin install consort@databricks-solutions; then
+      echo -e "  ${GREEN}✓${NC} Consort Copilot plugin installed"
+    else
+      echo -e "  ${YELLOW}!${NC} Copilot plugin install failed. Retry: $COPILOT_HINT"
+    fi
+  else
+    echo "  Skipped. When you are ready: $COPILOT_HINT"
+  fi
+else
+  echo -e "  ${BLUE}·${NC} GitHub Copilot CLI not found — skipping the Copilot plugin (needed only for the copilot executor)."
+fi
+
 echo
 echo -e "${BLUE}Next:${NC}"
-echo "  claude"
-echo "  /consort:start    # in the folder for your project"
+# Both coordinators work EITHER way — the bare CLI (your own agent auth) or, when
+# Unity Gateway is present, `ug <agent>` (turns routed through Databricks).
+echo "  Claude Code:"
+echo "    claude                       # the Claude Code CLI (your own auth)"
+if have ug; then
+  echo "    ug claude                    # …or route turns through Databricks (Unity Gateway)"
+fi
+echo "    /consort:start    # in the folder for your project"
+echo "  GitHub Copilot CLI:"
+echo "    ${COPILOT_CLI:-gh copilot}                   # the Copilot CLI"
+if have ug; then
+  echo "    ug copilot                   # …or route turns through Databricks (Unity Gateway)"
+fi
+echo "    /consort          # in the folder for your project"
 echo
 echo "When you create a project, /consort:start runs a full environment doctor"
 echo "against the workspace you choose — including that it has Lakebase enabled —"

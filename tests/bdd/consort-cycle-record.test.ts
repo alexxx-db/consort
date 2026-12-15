@@ -25,6 +25,7 @@ import {
   refactorStory,
   storyReviewState,
   resetStoryBuildState,
+  isAuthExpiredSummary,
   type GreenVerifier,
 } from "../../consort/pipeline/cycle-record.js";
 import { readAgentLog } from "../../consort/logging/agent-log.js";
@@ -112,7 +113,7 @@ describe("cycle-record: orchestration stamps RED/GREEN the probe can read", asyn
     // The per-cycle GREEN skips the serving app + the client pass when the story has no client-kind
     // test. The beforeEach test-list items carry no `kind` => no client test => false.
     beginNextPendingCycle({ consortDir: tdd, featureId: F, story: S });
-    let seen: boolean | undefined = undefined;
+    let seen: boolean | undefined ;
     const spy: GreenVerifier = async (a) => { seen = a.storyHasClientTests; return { passed: true, summary: "ok" }; };
     await greenOpenCycle({ consortDir: tdd, featureId: F, story: S, verify: spy });
     expect(seen).toBe(false);
@@ -126,7 +127,7 @@ describe("cycle-record: orchestration stamps RED/GREEN the probe can read", asyn
     ];
     writeJson(join(tdd, "features", F, "stories", S, "test-list-per-story.json"), { feature_id: F, story_id: S, items });
     beginNextPendingCycle({ consortDir: tdd, featureId: F, story: S });
-    let seen: boolean | undefined = undefined;
+    let seen: boolean | undefined ;
     const spy: GreenVerifier = async (a) => { seen = a.storyHasClientTests; return { passed: true, summary: "ok" }; };
     await greenOpenCycle({ consortDir: tdd, featureId: F, story: S, verify: spy });
     expect(seen).toBe(true);
@@ -232,7 +233,9 @@ describe("cycle-record: orchestration stamps RED/GREEN the probe can read", asyn
     // Mirror a really-built story: per-story test-list statuses are green too.
     const tlPath = join(tdd, "features", F, "stories", S, "test-list-per-story.json");
     const tl = JSON.parse(readFileSync(tlPath, "utf8")) as { items: Array<{ status: string }> };
-    tl.items.forEach((i) => (i.status = "green"));
+    tl.items.forEach((i) => {
+      i.status = "green";
+    });
     writeFileSync(tlPath, JSON.stringify(tl, null, 2) + "\n");
 
     const r = resetStoryBuildState(tdd, F, S);
@@ -530,5 +533,44 @@ describe("cycle-record: story-level review/refactor (story granularity)", async 
     expect(second.refactored).toBe(false);
     expect(second.escalated).toBe(true);
     expect(refactorPending(tdd, F, S)).toBe(true);
+  });
+
+  it("an AUTH-EXPIRED post-refactor verify escalates CLEANLY (source auth-expired), NOT a supersession assess / regression HIL (the F4/S1 case)", async () => {
+    await greenWholeStory();
+    writeJson(join(tdd, "cycles", F, S, "review-verdict.json"), { refactor: true, notes: "extract mixin" });
+    reviewStory(tdd, F, S);
+    // The client Vitest backend boot couldn't connect to Lakebase: "OAuth: User is not authorized".
+    const authFail: GreenVerifier = async () => ({ passed: false, summary: "client backend boot failed: OAuth: User is not authorized" });
+    const r = await refactorStory(tdd, F, S, { verify: authFail });
+    expect(r.refactored).toBe(false);
+    expect(r.needsAssess).toBeFalsy(); // short-circuits BEFORE the assess route — no wasted turn
+    expect(r.escalated).toBe(true);
+    expect(r.escalation?.source).toBe("auth-expired"); // clean re-auth escalation, not "driver-refactor"
+    expect(r.escalation?.reason).toMatch(/re-authenticate|databricks auth login/i);
+  });
+});
+
+// The single Databricks auth-expiry classifier, reused by the cycle verify escalation, the CLI wrapper,
+// AND the drive's CliEffectError handler (a mid-drive OAuth expiry → a clean re-authenticate escalation,
+// not the misleading "fix the checks / push the branch" generic). All three MUST agree on what counts.
+describe("isAuthExpiredSummary", () => {
+  it("matches the real mid-drive OAuth-expiry signatures (the F4 consort-cycle exit)", () => {
+    for (const s of [
+      "Error: A new access token could not be retrieved because the refresh token is invalid.",
+      'Databricks authentication failed for profile "fevm-stockflow": the cached token is missing or expired.',
+      "To reauthenticate, run the following command: databricks auth login --profile fevm-stockflow",
+      "ERROR: not authenticated",
+      "request failed: 401 Unauthorized",
+      "backend boot failed: OAuth: User is not authorized", // the F4/S1 Lakebase-connection phrasing
+    ]) {
+      expect(isAuthExpiredSummary(s)).toBe(true);
+    }
+  });
+
+  it("does NOT match an ordinary test/verify failure or empty output (no false re-auth escalation)", () => {
+    expect(isAuthExpiredSummary(undefined)).toBe(false);
+    expect(isAuthExpiredSummary("")).toBe(false);
+    expect(isAuthExpiredSummary("1 failed | 41 passed — AssertionError: expected 7 to be 4")).toBe(false);
+    expect(isAuthExpiredSummary("FAILED tests/test_pick.py::test_drawdown")).toBe(false);
   });
 });

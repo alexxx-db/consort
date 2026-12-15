@@ -115,6 +115,15 @@ an agent can set either aside. Consort puts routing, gates, and test immutabilit
 deterministic state machine the agent cannot edit, and grounds "green" in a real database run.
 See the table above.
 
+**What does Consort add over Neon's GitHub + Vercel branch previews, MCP database tools, or the Databricks app builder?**
+Those give you the *pieces* — a branch per PR, a database tool an agent can call, a scaffolded app. Consort is the *loop that governs them*: a deterministic state machine that routes spec → design → test → build → deploy, holds tests immutable, and defines "green" as a real runner passing against an ephemeral branch. A branch-preview integration provisions a branch; it does not stop an agent from editing the test to make it pass, or gate a merge on a real database run. Consort uses the Lakebase branch as the verification substrate inside that governed loop — the integration is a prerequisite, not the method.
+
+**Does every app need Postgres? Where does Consort fit, and where doesn't it?**
+No. Consort is for building a **transactional application backend** on a relational schema — if the work has no owned OLTP schema (a static site, a pure analytics/BI surface, a stateless function), it is not the tool. Within that fit it stays modular: the language and migration toolchain are your choice (see below), and the deploy step is a typed, pluggable target declared in `deploy-targets.yaml` — a `local` working-software target ships today, with other host types as a declared extension point (Consort does not bind you to a specific host, and it does not itself produce a Databricks App). It assumes Postgres because the verification model — an ephemeral copy-on-write branch you can test against and throw away — is what Lakebase Postgres provides.
+
+**Who owns the schema — Consort, or my migration tools?**
+Your repository does. The schema is your application's own relational schema, evolved by **your** migration tool (Alembic, Flyway, Liquibase) committed to your repo — Consort runs those migrations, it does not invent a schema format or hold the source of truth. Lakebase branches are throwaway *environments* to run and verify those migrations against; the durable definition lives in your migrations, in git, under normal review.
+
 **What editors and clients does Consort work with?**
 It is terminal-first and works with Claude Code, and it detects and launches into any
 VS Code-compatible IDE (VS Code, Cursor, and others), offering to open the project and its
@@ -123,8 +132,8 @@ OpenAI Codex, Cursor-via-MCP, Databricks Genie Code) and as an OpenAI Foundry to
 
 **What do I need to run it?**
 A Databricks workspace with Lakebase enabled, the Databricks CLI, and standard language
-toolchains. See the [README](../README.md) getting-started section.
+toolchains. See the [Getting started](getting-started.md) guide.
 
 ---
 
-See also the [README](../README.md) for getting started and installation.
+See also the [Getting started](getting-started.md) guide for installation.

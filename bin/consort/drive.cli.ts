@@ -28,16 +28,18 @@ import {
 import { migrateLegacyArtifactDir } from "../../consort/config/migrate-artifact-dir.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import { relaunchDetached as spawnDetached } from "../../consort/session/relaunch-detached.js";
 import * as readline from "node:readline";
 
 import { recordTurn, seedRecorderBaseline, recordCorrespondence, recordRoutingDecision, lastRecordedOrdinal, type CorrespondenceEntry } from "../../consort/logging/turn-recorder.js";
 import { readAgentLog } from "../../consort/logging/agent-log.js";
 import { recordBuildTurn, nextBuildTurnNumber } from "../../consort/pipeline/record-build.js";
-import { commitExperimentCode, ProtectedBranchCommitError } from "../../consort/pipeline/cycle-record.js";
-import { runDriver, driverBoundOptions, ProtocolViolationError, UnexpectedCallbackError, type DriveEffects, type DriverBound, type RunDriverResult, type RunDriverOptions } from "../../consort/orchestrator/drive/orchestrator-run.js";
+import { commitExperimentCode, ProtectedBranchCommitError, isAuthExpiredSummary } from "../../consort/pipeline/cycle-record.js";
+import { runDriver, driverBoundOptions, ProtocolViolationError, UnexpectedCallbackError, type DriveEffects, type DriverBound, type RunDriverResult } from "../../consort/orchestrator/drive/orchestrator-run.js";
 import type { DriveState } from "../../consort/orchestrator/workflow/workflow-vocabulary.js";
 import { writeEscalation } from "../../consort/gates/escalation.js";
+import { resyncOffTreeStampIfPresent, defaultRunVerify } from "../../consort/deploy/deploy.js";
 import { RouteContractError } from "../../consort/orchestrator/steps/assert-route-satisfiable.js";
 import { emitNextJson, buildNextSnapshot } from "../../consort/orchestrator/status/next.js";
 import { emitAgentLogEvent } from "../../consort/logging/agent-log.js";
@@ -49,6 +51,7 @@ import {
   type PauseMilestone,
   type WorkflowAction,
 } from "../../consort/orchestrator/drive/orchestrator-drive.js";
+import { gatedStopWhen, pendingGateOf, pendingInputOf, stepResultOf } from "../../consort/orchestrator/drive/drive-decisions.js";
 import {
   buildDriveEffects,
   commandsForAction,
@@ -64,7 +67,6 @@ import {
   syncBacklog,
   deriveSprintPlanningState,
   type SprintEffects,
-  type DriveStepResult,
 } from "../../consort/intake/orchestrator-sprint.js";
 import { resolveConsortSettings, applyProjectOverrides } from "../../consort/orchestrator/settings/project-settings.js";
 import { describeAction, approveHint, makeOnAction, parkedGateSurfacedEvent, gateAlreadySurfaced } from "../../consort/logging/orchestrator-logging.js";
@@ -144,7 +146,7 @@ Flags:
   --max-steps <n>      Stop after n actions (incremental/live testing + safety)
   --plan-only          Tier-2: run the sprint planning sub-machine only (/plan)
   --only <phase>       Tier-2 bound: design | build | deploy (one phase, then stop).
-                       REQUIRED for a feature drive — a bare --feature with no phase
+                       REQUIRED for a feature drive – a bare --feature with no phase
                        is refused (determinism: a design drive never becomes a build).
   --pause-before <m>   PAUSE (not stop) just before a handoff: navigator (the
                        build kickoff) | release-engineer (the deploy/verify). The
@@ -236,6 +238,47 @@ function makeConfirmContinue(): (action: WorkflowAction) => Promise<void> {
  * normal run is unaffected. Only build turns (invoke-role navigator|driver) are
  * recorded; design/deploy turns are not build output.
  */
+/**
+ * Close each promote SCM sub-step (prepare-pr / wait-ci / merge) with a release-engineer
+ * completion marker emitted AFTER its effect lands. The `onAction` hook already emits the
+ * sub-step's START before the effect runs; this emits its DONE after, so each sub-step is a
+ * real SPAN that brackets the actual SCM work (branch push + PR open, CI wait, merge + migrate).
+ *
+ * Without the close, each sub-step was a SINGLE agent-log event – a one-frame flash that the
+ * live board could miss inside one poll interval and the scrub drag could never land on. With
+ * it, the promote lane lights dp-pr / dp-ci / dp-merge for the FULL duration of each step live,
+ * and each occupies a scrub RANGE (start..done) instead of an un-scrubbable instant. The DONE
+ * note carries the SAME sub-step token the START used, so the topology matcher (which keys on
+ * the phase=promote message substring) lights the SAME lane card on both ends of the span.
+ *
+ * Always on (observability-only, best-effort): a logging failure never aborts the drive.
+ */
+const PROMOTE_SPAN_STEPS: ReadonlySet<string> = new Set(["prepare-pr", "wait-ci", "merge"]);
+function withPromoteSpanClose(inner: DriveEffects, cfg: DriveEffectsConfig): DriveEffects {
+  return {
+    ...inner,
+    async perform(action) {
+      await inner.perform(action);
+      if (PROMOTE_SPAN_STEPS.has(action.kind)) {
+        try {
+          emitAgentLogEvent(
+            {
+              role: "release-engineer",
+              level: "info",
+              feature_id: cfg.featureId,
+              event: "reasoning",
+              slots: { phase: "promote", note: `release-engineer: ${action.kind} complete` },
+            },
+            { consortDir: cfg.consortDir },
+          );
+        } catch {
+          /* swallow: observability is not load-bearing for the run */
+        }
+      }
+    },
+  };
+}
+
 function withBuildRecording(inner: DriveEffects, cfg: DriveEffectsConfig): DriveEffects {
   const recordBuildDir = consortEnv("RECORD_BUILD_DIR")?.trim();
   if (!recordBuildDir) return inner;
@@ -331,7 +374,7 @@ function projectCorrespondence(
   const at = new Date().toISOString();
   // Timestamp each beat from its agent-log TWIN so the conversation interleaves with the events it
   // mirrors instead of clumping after perform(): the ASK sits at `gate.surfaced` (passed in from the
-  // FULL log — the gate is surfaced on an EARLIER turn than it is approved, so it is NOT in this
+  // FULL log – the gate is surfaced on an EARLIER turn than it is approved, so it is NOT in this
   // approve turn's `fresh` slice), the ANSWER at `gate.approved`. So ask ALWAYS precedes answer; the
   // ask NEVER falls back to now() (that was the bug that sorted the ask after the answer).
   const answerAt = isGate ? gateEv?.timestamp ?? at : at;
@@ -354,7 +397,7 @@ function projectCorrespondence(
     at: askAt,
     ...(phase ? { phase } : {}),
     // role mirrors the agent-log twin (`gate.surfaced` is role=orchestrator) so the dashboard
-    // brackets + colours it exactly as the event row does — one role→colour door, no parsing.
+    // brackets + colours it exactly as the event row does – one role→colour door, no parsing.
     request: { kind, role: "orchestrator", prompt: askPrompt, presentation: { format: "markdown", rendered: askRendered } },
     response: { by: "orchestrator" },
     outcome: { validated: true },
@@ -366,7 +409,7 @@ function projectCorrespondence(
     iteration,
     at: answerAt,
     ...(phase ? { phase } : {}),
-    // role mirrors the agent-log twin (`gate.approved` is role=product-owner — the HIL approving
+    // role mirrors the agent-log twin (`gate.approved` is role=product-owner – the HIL approving
     // as PO), so the beat brackets + colours identically to that event row.
     request: { kind, role: "product-owner", prompt: askPrompt, presentation: { format: "markdown", rendered: askRendered } },
     response: {
@@ -437,7 +480,7 @@ function withTurnRecording(inner: DriveEffects, cfg: DriveEffectsConfig): DriveE
       const after = readAgentLog({ consortDir: cfg.consortDir });
       const fresh = after.slice(logLenBeforePerform); // entries the proxy appended this turn
       // The gate is SURFACED on an earlier turn than it is APPROVED, so gate.surfaced is NOT in this
-      // (approve) turn's `fresh` slice — read its real timestamp from the FULL log so the ASK beat
+      // (approve) turn's `fresh` slice – read its real timestamp from the FULL log so the ASK beat
       // precedes the ANSWER (else it would fall back to now() and sort after the answer).
       const gateSurfacedTs = isGate
         ? [...after].reverse().find((e) => e.event === "gate.surfaced")?.timestamp
@@ -483,39 +526,8 @@ function withTurnRecording(inner: DriveEffects, cfg: DriveEffectsConfig): DriveE
 
 /** Compose a phase bound's stopWhen with the interactive gate stop: in
  *  interactive mode the driver also halts at each HITL gate for the human. */
-function gatedStopWhen(
-  base: RunDriverOptions["stopWhen"],
-  interactive: boolean,
-): RunDriverOptions["stopWhen"] {
-  if (!interactive) return base;
-  // Interactive: also stop where the HUMAN provides an input artifact (the PO's
-  // feature-requests at author-requests), so the human supplies them and re-runs
-  // – the same transition the Human Proxy performs headless.
-  return (a) => (base?.(a) ?? false) || isHitlGateAction(a) || isHumanInputAction(a);
-}
-
-/** The HITL gate a bounded run halted at (interactive mode), or undefined. */
-function pendingGateOf(r: RunDriverResult): WorkflowAction | undefined {
-  return r.stoppedAtBound && r.stoppedAt && isHitlGateAction(r.stoppedAt) ? r.stoppedAt : undefined;
-}
-
-/** The HUMAN-INPUT stop a bounded run halted at (interactive mode) – the PO's
- *  `author-requests`, or undefined. gatedStopWhen halts here so the human supplies
- *  the feature-request(s); it is NOT an approval gate, so pendingGateOf misses it.
- *  Surfacing it separately is why interactive `--plan-only` no longer misreports a
- *  PO pause (nothing produced) as "plan gate approved" (Finding 5). */
-function pendingInputOf(r: RunDriverResult): WorkflowAction | undefined {
-  return r.stoppedAtBound && r.stoppedAt && isHumanInputAction(r.stoppedAt) ? r.stoppedAt : undefined;
-}
-
-/** Map a driver result to the sprint's DriveStepResult. Carries BOTH halt kinds:
- *  a clean interactive pause (pendingGate) AND a raise-to-HIL (escalated), so the
- *  sprint orchestrator stops on either instead of counting an escalated feature
- *  "complete" and advancing (which then trips the next claim's already-claimed
- *  guard). Mirrors the single-feature drive's escalated/pendingGate handling. */
-function stepResultOf(r: RunDriverResult): DriveStepResult {
-  return { pendingGate: pendingGateOf(r), pendingInput: pendingInputOf(r), escalated: r.escalated, escalation: r.escalation };
-}
+// gatedStopWhen, pendingGateOf, pendingInputOf, stepResultOf are pure drive decisions,
+// now in consort/orchestrator/drive/drive-decisions.ts (imported above).
 
 function reportGate(gate: WorkflowAction, ctx: { featureId?: string; sprint?: string; featureBranch?: string; consortDir?: string } = {}): void {
   // Surface the parked gate to the log so the dashboard shows "waiting on you" and
@@ -885,7 +897,7 @@ async function runSprintMode(args: ParsedArgs): Promise<number> {
       resetStaleTerminalPhase(cfg.consortDir);
       cfg.runner = execRunner(cfg);
       snapshotRunConfig(cfg, "full", gates);
-      const r = await runDriver(withTelemetry(withTurnRecording(withBuildRecording(buildDriveEffects(cfg), cfg), cfg), telemetry), {
+      const r = await runDriver(withTelemetry(withTurnRecording(withBuildRecording(withPromoteSpanClose(buildDriveEffects(cfg), cfg), cfg), cfg), telemetry), {
         stopWhen: gatedStopWhen(undefined, interactive),
       });
       return stepResultOf(r);
@@ -1105,6 +1117,42 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** The pid the running drive recorded for itself in .consort/drive.pid, or null when the file is
+ *  absent/unparseable. Shared by stopDrive and the single-drive mutex (assertSingleDrive). */
+export function readDrivePid(consortDir: string): number | null {
+  const file = drivePidPath(consortDir);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const pid = (JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: number }).pid;
+    return typeof pid === "number" ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** SINGLE-DRIVE MUTEX. A project has exactly ONE orchestrator: the drive dispatches role agents
+ *  sequentially and each agent turn appends one entry to the SINGLE-WRITER turns/index.json ledger.
+ *  Two drives racing that ledger straddle ordinals + corrupt the per-turn record audit (the exact
+ *  failure a kill-and-relaunch-too-fast produces). Refuse to start when another drive's recorded pid
+ *  is still ALIVE. A clean `consort-drive --stop` removes drive.pid; a crash leaves a DEAD pid
+ *  (pidAlive=false) which we silently take over. Returns true when it is safe to proceed. Called by
+ *  the REAL in-process orchestrator only (after the --detach re-launch), so its own pid is not yet
+ *  in the file and never false-refuses itself. */
+export function assertSingleDrive(consortDir: string): boolean {
+  const existing = readDrivePid(consortDir);
+  if (existing !== null && existing !== process.pid && pidAlive(existing)) {
+    process.stderr.write(
+      `consort-drive: another drive is already running on this project (pid ${existing}). A project has ` +
+        `ONE orchestrator – two drives racing the turns/index.json ledger straddle ordinals and corrupt ` +
+        `the per-turn record audit. Stop the live drive first with a clean tree-kill:\n` +
+        `  consort-drive --stop\n` +
+        `then re-run. (If that pid is genuinely dead, remove .consort/drive.pid and re-run.)\n`,
+    );
+    return false;
+  }
+  return true;
+}
+
 /** Halt the running drive + its whole process tree (the executor's claude -p
  *  children included), reading the pid the drive recorded for itself. */
 export async function stopDrive(consortDir: string): Promise<number> {
@@ -1179,7 +1227,7 @@ function teeStderrToDriveLog(consortDir: string): void {
     // at exit. APPEND ("a"), NOT truncate: ONE logical run is MANY drive invocations (the parallel
     // fan-out's top-level drive + the serial-first AC + each resumed/auto-continued top-level). A
     // truncate here let a LATER invocation (e.g. the post-fan-out "build already complete" resume)
-    // WIPE the fan-out + merge narration — the forensics were lost. Appending preserves the whole run;
+    // WIPE the fan-out + merge narration – the forensics were lost. Appending preserves the whole run;
     // the run's true start truncates ONCE (the --detach launcher + restart runbook), so stale
     // prior-run content does not accumulate. The fd is closed by the OS on exit.
     const fd = fs.openSync(path.join(consortDir, "drive-live.log"), "a");
@@ -1221,6 +1269,10 @@ async function main(): Promise<number> {
     if (pid !== null) return 0;
     process.stderr.write("consort-drive: detach re-spawn failed – running in-process instead.\n");
   }
+  // SINGLE-DRIVE MUTEX (before we claim the pid): refuse to start a SECOND orchestrator on this
+  // project while one is still live. The turns/index.json ledger has exactly one writer; two racing
+  // drives corrupt the per-turn audit. A clean `--stop` or a dead pid lets us proceed.
+  if (!assertSingleDrive(cdir)) return 1;
   // Record THIS process's own pid (post-detach, so it is always the real
   // orchestrator's) for `consort-drive --stop` (issue #204.3).
   writeDrivePid(cdir);
@@ -1334,13 +1386,13 @@ async function main(): Promise<number> {
   }
   // Determinism (hard rule): a feature drive MUST name its phase. A bare `consort-drive --feature F`
   // with no --only (and not --plan-only) is REFUSED rather than silently running an unbounded
-  // design+build+deploy drive — so "invoke a design loop" can NEVER non-deterministically become a
+  // design+build+deploy drive – so "invoke a design loop" can NEVER non-deterministically become a
   // build. Build and deploy are always explicit, phase-bounded acts (`/build`, `/deploy`, or
   // `--only build|deploy`); design is `/design` or `--only design`. `/sprint` (--sprint) is the
   // end-to-end entry and returned above; it never reaches here.
   if (bound === undefined && !args.planOnly && args.feature) {
     process.stderr.write(
-      `consort-drive: a feature drive must name its phase — pass --only design|build|deploy ` +
+      `consort-drive: a feature drive must name its phase – pass --only design|build|deploy ` +
         `(or use the /design, /build, /deploy commands). A bare --feature with no phase is refused so ` +
         `"drive this feature" can never silently run design AND build.\n`,
     );
@@ -1372,9 +1424,15 @@ async function main(): Promise<number> {
   // stale predecessor's branch as this feature's featureBranch, so the experiment
   // would fork from (and the build commit onto) the wrong branch. Block loud – the
   // human claims this feature (or reconciles the prior one) first.
+  // EXCEPTION – a cleanly `merged` prior is a sprint HAND-OFF, not an out-of-band
+  // conflict: the previous feature shipped (its code is in the tier parent THIS feature
+  // forks from), and the claim CLI advances `merged` -> `feature-claimed`. A finished
+  // sprint leaves the last feature at `merged`, so refusing here wrongly dead-ended the
+  // NEXT feature's first drive. Only a NON-merged foreign claim (another feature still in
+  // flight) risks the wrong-branch fork – refuse that; the auto-claim below handles merged.
   {
     const scm = readWorkflowState(cfg.projectDir);
-    if (isForeignFeatureClaim(scm, cfg.featureId)) {
+    if (isForeignFeatureClaim(scm, cfg.featureId) && scm?.state !== "merged") {
       process.stderr.write(
         `consort-drive: refusing to drive "${cfg.featureId}" – the SCM workflow state records a\n` +
           `DIFFERENT feature "${scm?.feature_id}" (branch ${scm?.branch ?? "?"}). Driving now would fork the\n` +
@@ -1399,7 +1457,7 @@ async function main(): Promise<number> {
   }
 
   // Claiming the paired feature branch is an UN-SKIPPABLE precondition of the feature
-  // lane, owned by THIS driver — not the entering command — so it holds no matter HOW the
+  // lane, owned by THIS driver – not the entering command – so it holds no matter HOW the
   // lane is entered (/design, /build, /deploy, a plain `consort-drive --feature`, or a
   // phase-bound `--only design`). Entering with no feature claimed leaves the working tree
   // on the tier parent (e.g. staging) with no feature_id; previously the driver refused
@@ -1409,9 +1467,15 @@ async function main(): Promise<number> {
   // DIFFERENT claimed feature. Skipped in replay lanes (no live branch); never reached by
   // --dry-run (returned above), so planning stays unblocked.
   if (!inReplayLane) {
-    const claimed = readWorkflowState(cfg.projectDir)?.feature_id?.trim();
-    if (!claimed) {
-      process.stderr.write(`consort-drive: no feature branch claimed — claiming the paired "${cfg.featureId}" branch (un-skippable Step 0)...\n`);
+    const scmBefore = readWorkflowState(cfg.projectDir);
+    const claimed = scmBefore?.feature_id?.trim();
+    // Claim when there is no ACTIVE claim for THIS feature: either no feature_id at all, OR a
+    // foreign claim the guard above admitted as a clean hand-off (a MERGED prior – e.g. the last
+    // feature of a finished sprint). The claim advances scaffold-complete/merged -> feature-claimed,
+    // cutting THIS feature's paired branch from the tier parent so the experiment never inherits the
+    // shipped predecessor's branch.
+    if (!claimed || isForeignFeatureClaim(scmBefore, cfg.featureId)) {
+      process.stderr.write(`consort-drive: claiming the paired "${cfg.featureId}" branch (un-skippable Step 0)...\n`);
       const lkShim = path.join(cfg.projectDir, "scripts", "lk");
       try {
         await spawnCmd(lkShim, ["lakebase-scm-claim-feature-branch", cfg.featureId, "--project-dir", cfg.projectDir, "--json"], cfg.projectDir);
@@ -1422,12 +1486,85 @@ async function main(): Promise<number> {
         );
         return 2;
       }
-      if (!readWorkflowState(cfg.projectDir)?.feature_id?.trim()) {
-        process.stderr.write(
-          `consort-drive: claim ran but the SCM workflow state still has no feature_id for "${cfg.featureId}" — reconcile, then re-run.\n`,
-        );
-        return 2;
+    }
+    // Claiming is only HALF the invariant. The claim CLI `git checkout -b`s the paired branch
+    // only when it CREATES it; an ALREADY-claimed feature leaves the working tree wherever HEAD
+    // happened to be – the tier parent (e.g. staging) when a lane is entered directly. The OTHER
+    // half – the working tree is actually ON the claimed paired branch – belongs to the SAME single
+    // owner and must hold UNCONDITIONALLY, every entry (/design, /build, /deploy, plain --feature,
+    // or a phase-bound --only), every time. Without it an `--only design` entered from staging ran
+    // the ENTIRE design lane on staging and committed the corpus there; the experiment cut then
+    // forked the still-stale feature branch and raised "story not in the pipeline" to HIL. There is
+    // no second door: this is the one place the branch gets claimed AND checked out. A plain
+    // (non-force) checkout is a no-op when already on the branch and SURFACES (never destroys) a
+    // conflicting dirty tree rather than force-switching over uncommitted work.
+    const scm = readWorkflowState(cfg.projectDir);
+    const claimedBranch = scm?.feature_id?.trim() ? scm?.branch?.trim() : undefined;
+    if (!claimedBranch) {
+      process.stderr.write(
+        `consort-drive: claim ran but the SCM workflow state has no claimed branch for "${cfg.featureId}" – reconcile (lakebase-scm-claim-feature-branch ${cfg.featureId}), then re-run.\n`,
+      );
+      return 2;
+    }
+    // A plain `git checkout <b>` auto-creates a local tracking branch from origin/<b>
+    // (the fresh-clone case), so the only way it can fail for a NON-dirty tree is the
+    // branch existing NOWHERE – a vanished claim: the SCM workflow state still names it
+    // but the branch was deleted out of band (a restore, a manual delete). Distinguish
+    // that from a dirty tree so the operator gets the real cause + remedy, not a
+    // misleading "conflicting uncommitted changes".
+    const refReachable = (ref: string): boolean => {
+      try {
+        execFileSync("git", ["rev-parse", "--verify", "--quiet", ref], {
+          cwd: cfg.projectDir,
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        return true;
+      } catch {
+        return false;
       }
+    };
+    if (!refReachable(`refs/heads/${claimedBranch}`) && !refReachable(`refs/remotes/origin/${claimedBranch}`)) {
+      process.stderr.write(
+        `consort-drive: the claimed paired branch "${claimedBranch}" for "${cfg.featureId}" does not exist locally or on origin – ` +
+          `the SCM claim survived but its branch was deleted out of band.\n` +
+          `        Re-create it from its parent and re-run, or reset the stale claim:\n` +
+          `            git branch ${claimedBranch} ${scm?.parent_branch ?? "staging"}\n` +
+          `            # or: lakebase-scm-abandon-feature   (resets the claim to scaffold-complete so the drive re-claims)\n`,
+      );
+      return 2;
+    }
+    try {
+      await spawnCmd("git", ["checkout", claimedBranch], cfg.projectDir);
+    } catch (err) {
+      process.stderr.write(
+        `consort-drive: could not check out the claimed paired branch "${claimedBranch}": ${err instanceof Error ? err.message : String(err)}.\n` +
+          `        The working tree may carry conflicting uncommitted changes; resolve them, then re-run.\n`,
+      );
+      return 2;
+    }
+    cfg.featureBranch = claimedBranch;
+    // Step 0 (DB): heal an ORPHAN (off-tree) alembic stamp on the just-checked-out feature-branch DB ONCE,
+    // up front – the SOURCE of the orphan a reopened migration-bearing story leaves (dbResyncNeeded). Left
+    // on the feature branch it propagates to every experiment cut, the per-cycle verify (the #15 resync
+    // only heals that pass's child, not the parent), AND the post-merge `alembic current` gate – so the
+    // halt resurfaces each resume. Healing it here, before any work, means no downstream path sees it.
+    // Conditional (probes first; resets only a genuinely off-tree branch) + python-only; never throws into
+    // the drive. Branch DBs are disposable COW substrate, so the reset is safe.
+    try {
+      const heal = resyncOffTreeStampIfPresent(cfg.projectDir, defaultRunVerify);
+      if (heal.probedOffTree) {
+        process.stderr.write(
+          heal.reset
+            ? `consort-drive: healed an ORPHAN alembic stamp on the feature branch "${claimedBranch}" ` +
+                `(resynced the branch DB to head) – a reopened migration-bearing story left it off-tree.\n`
+            : `consort-drive: detected an ORPHAN alembic stamp on "${claimedBranch}" but the resync did not ` +
+                `complete; migrations may still fail – reset the branch DB to head manually, then re-run.\n`,
+        );
+      }
+    } catch (err) {
+      process.stderr.write(
+        `consort-drive: feature-branch orphan-stamp heal skipped (${err instanceof Error ? err.message : String(err)}).\n`,
+      );
     }
   }
 
@@ -1463,7 +1600,7 @@ async function main(): Promise<number> {
   const exitCode: number = await (async (): Promise<number> => {
   try {
     result = await runDriver(
-      withTelemetry(withTurnRecording(withBuildRecording(buildDriveEffects(cfg), cfg), cfg), telemetry),
+      withTelemetry(withTurnRecording(withBuildRecording(withPromoteSpanClose(buildDriveEffects(cfg), cfg), cfg), cfg), telemetry),
       {
         maxSteps: args.maxSteps,
         transition: boundOpts.transition,
@@ -1502,7 +1639,7 @@ async function main(): Promise<number> {
       // architecture artifacts and the design-system client files (favicon index.html, the app
       // icon, src/assets, theme.css + global.css). Without it the design output sits UNCOMMITTED
       // on the feature branch, which re-dirties the tree and blocks the next experiment fork's
-      // clean-tree check — the exact state a human/agent then hand-commits ad hoc. commitExperimentCode
+      // clean-tree check – the exact state a human/agent then hand-commits ad hoc. commitExperimentCode
       // force-includes design/architecture + allow-lists the new client/src assets, is a no-op on a
       // clean tree, and refuses on a protected tier (design must run on the feature branch).
       if (result.stoppedAt?.kind === "design-complete") {
@@ -1513,7 +1650,7 @@ async function main(): Promise<number> {
           );
           if (committed) process.stderr.write(`[drive] committed the design corpus to the feature branch\n`);
         } catch (e) {
-          // A protected-tier commit means design ran on a shared tier — a real misconfiguration;
+          // A protected-tier commit means design ran on a shared tier – a real misconfiguration;
           // surface it. Otherwise best-effort: never fail a completed design on a bookkeeping commit.
           if (e instanceof ProtectedBranchCommitError) throw e;
           process.stderr.write(`[drive] design corpus commit skipped: ${e instanceof Error ? e.message : String(e)}\n`);
@@ -1598,19 +1735,42 @@ async function main(): Promise<number> {
     // (e.g. "CI failed for PR <url>. Failed checks: …") to the drive log above;
     // consort-diagnose bundles it. Mirrors the deploy-verify escalation pattern.
     if (err instanceof CliEffectError) {
-      const reason = `${err.bin} exited ${err.code}. See the drive log above for the failing checks / cause; fix them (push to the branch) and re-run.`;
+      // A mid-drive Databricks OAuth EXPIRY surfaces as a non-zero CLI effect (consort-cycle / deploy
+      // et al.) whose captured output carries the reauth signature. The up-front checkDatabricksAuth
+      // only catches a token already dead at drive START – a token that expires DURING a long run lands
+      // HERE. The generic "fix the failing checks / push to the branch" reason is MISLEADING for it
+      // (there is no code defect to push; the drive's own work is fine), so detect the signature and
+      // write a CLEAN re-authenticate-then-resume escalation – the human's single action is obvious and
+      // the merged work stays intact. Reuses isAuthExpiredSummary (the same classifier the cycle verify
+      // + the CLI wrapper use), so the three paths never disagree on what "auth expired" means.
+      const authExpired = isAuthExpiredSummary(err.capturedOutput);
+      const profile = process.env.DATABRICKS_CONFIG_PROFILE;
+      const reauthCmd = `databricks auth login${profile ? ` --profile ${profile}` : ""}`;
+      const source = authExpired ? "auth-expired" : `cli:${err.bin}`;
+      const reason = authExpired
+        ? `Databricks auth expired mid-drive (${err.bin} exited ${err.code}): the OAuth session/refresh token is no longer valid, so credential minting was refused. This is NOT a code defect – re-authenticate, then re-run the drive to resume from here (no reset; merged stories are intact).`
+        : `${err.bin} exited ${err.code}. See the drive log above for the failing checks / cause; fix them (push to the branch) and re-run.`;
+      const how_to_resolve = authExpired
+        ? `Re-authenticate: \`${reauthCmd}\`, then re-run the drive to resume. The merged work is untouched; nothing to fix in code. This record is kept (stamped resolved_at) once the auth is restored – do NOT hand-edit or rm it.`
+        : undefined;
       // The failing command's captured stdout/stderr travels WITH the escalation, so a human (or a
       // resuming session) sees the actual error without manually re-running the command.
       const captured_output = err.capturedOutput;
       try {
-        writeEscalation(cfg.consortDir, { source: `cli:${err.bin}`, reason, feature_id: cfg.featureId, captured_output });
+        writeEscalation(cfg.consortDir, {
+          source,
+          reason,
+          feature_id: cfg.featureId,
+          captured_output,
+          ...(how_to_resolve ? { how_to_resolve } : {}),
+        });
         emitAgentLogEvent(
           {
             role: "orchestrator",
             level: "error",
             event: "escalation.raised",
             feature_id: cfg.featureId,
-            slots: { source: `cli:${err.bin}`, reason },
+            slots: { source, reason },
           },
           { consortDir: cfg.consortDir },
         );
@@ -1618,8 +1778,9 @@ async function main(): Promise<number> {
         /* best-effort; the classified halt line below is the load-bearing signal */
       }
       process.stderr.write(
-        `[drive] RAISED TO HIL – ${err.bin} failed.\n` +
+        `[drive] RAISED TO HIL – ${authExpired ? "Databricks auth expired mid-drive" : `${err.bin} failed`}.\n` +
           `        reason: ${reason}\n` +
+          (authExpired ? `        re-authenticate: ${reauthCmd}\n        then re-run the drive to resume (no reset).\n` : "") +
           (captured_output ? `        failing output (tail):\n${captured_output.split("\n").map((l) => "        | " + l).join("\n")}\n` : "") +
           `        recorded under ${path.basename(cfg.consortDir)}/escalations/ ; once the root cause is fixed, clear it with \`consort-resolve-escalation\` (keeps the record – do NOT rm it), then re-run to resume.\n` +
           `        To troubleshoot or share the failure, bundle the local forensics: consort-diagnose\n`,

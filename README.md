@@ -148,6 +148,42 @@ cd consort
 npm install   # the prepare script builds dist/
 ```
 
+### Running on GitHub Copilot
+
+Consort can drive its role turns through the **GitHub Copilot CLI** instead of Claude Code: the same deterministic orchestrator, gates, and test-driven loop, with each role run as `copilot -p` (routed to Databricks models). The executor is chosen once, when the project is created.
+
+**Install the Copilot plugin** (the Consort coordinator skill, the role agents, and the MCP server) from the Consort marketplace — the same shape as the Claude Code plugin, and the Copilot CLI's non-deprecated path (direct repo/URL/local-path installs are being phased out in favor of `plugin@marketplace`):
+
+```bash
+copilot plugin marketplace add databricks-solutions/consort
+copilot plugin install consort@databricks-solutions
+# (use `gh copilot …` if you run Copilot as the gh extension)
+```
+
+The bootstrap in [step 0](#getting-started) does this for you when a Copilot CLI is present (it works over `curl|bash` — Copilot fetches the plugin from the repo, no checkout or npm needed). After a new release, pick it up with `copilot plugin marketplace update databricks-solutions && copilot plugin update consort@databricks-solutions` — once the plugin is installed, use `plugin update` (not `plugin install`, which does not upgrade in place), so the coordinator skill + agents are refreshed from the new release rather than left on the cached older copy.
+
+**Create a project on the Copilot executor.** Pass `--executor copilot` at creation. It is persisted to `.lakebase/consort-config.json` (`project.executor`) as the single source of truth and is fixed for the life of the project (default: `claude`):
+
+```bash
+lakebase-create-project --project-name <name> --parent-dir <dir> \
+  --databricks-host <url> --github-owner <owner> --executor copilot
+```
+
+**Run it.** Start the Copilot CLI inside the project, then invoke the Consort coordinator skill (it drives the same `/plan -> /design -> /build -> /deploy` loop, stopping at every gate):
+
+```bash
+copilot            # or: gh copilot
+```
+
+To route turns through Databricks with Unity Gateway, install `ug` (`uv tool install git+https://github.com/databricks/unity-gateway`), then launch either executor through it:
+
+```bash
+ug copilot         # Copilot, through Databricks
+ug claude          # the Claude Code equivalent
+```
+
+Both the bare CLIs (`claude` / `copilot`) and the `ug`-wrapped forms are supported.
+
 ### Prerequisites
 
 The bootstrap in [step 0](#getting-started) checks and installs these for you; they are listed here for reference and surface only when the doctor reports one missing.

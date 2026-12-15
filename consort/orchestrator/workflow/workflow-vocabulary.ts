@@ -190,6 +190,10 @@ export interface StoryBuild {
    *  supersedes (-> Driver permissive green) or confirm a genuine regression
    *  (-> escalate). */
   assessGreenAc?: string | null;
+  /** An AC the GREEN smell gate flagged with an UNSPENT test-RESILIENCE reauthor marker,
+   *  or null. Drives the Navigator RE-AUTHOR turn (it edits the flaky test resilient),
+   *  then re-verify. One-shot. */
+  reauthorResilienceAc?: string | null;
   /** An AC whose green-failure the Navigator assessed as a DRIVER-FIXABLE genuine
    *  regression (it recorded a fix directive), with its one repair not yet
    *  consumed, or null. Drives a bounded Driver REPAIR turn (the diagnosis +
@@ -237,6 +241,14 @@ export interface StoryBuild {
   deployVerifyRefactorPending?: boolean;
   /** The PO accepted: experiment merged into the feature branch, story done. */
   accepted: boolean;
+  /** A SURGICAL post-acceptance repair is pending on this already-accepted story
+   *  (pipeline `story.repair.status === "pending"`). The repair CLI recorded the gap
+   *  and appended a covering test-list item (e.g. an uncovered persistence invariant's
+   *  migration-survival test) + re-froze the test_list gate; the build lane now RE-USES
+   *  the ordinary Navigator-RED -> Driver-GREEN steps to build + green that one added
+   *  test against the (already-merged) feature branch, then `complete-repair` restores
+   *  the story to done. This is NOT revise: the acceptance + merged experiment stand. */
+  repairPending?: boolean;
 }
 
 /** A story's full design + gate + build status, as the driver sees it. */
@@ -390,6 +402,12 @@ export interface DriveState {
   /** An unresolved blocking escalation (failed-green run, blocking smell, verify
    *  fail). When set, nextTransition pre-empts everything with raise-to-hil. */
   escalation?: DriveEscalation | null;
+  /** SPRINT scope only: every committed backlog feature is delivered (all stories done +
+   *  accepted). Set by deriveSprintPlanningState from the per-feature pipelines. When true,
+   *  buildNextSnapshot emits a terminal `done` action so a FINISHED sprint parks at a clean
+   *  stop (awaiting_human/done) instead of the stale `planning-complete` checkpoint — otherwise
+   *  a completed hands-off sprint reads as mid-flight and blocks clean-stop-gated ops (upgrade). */
+  sprintDelivered?: boolean;
 }
 
 export type WorkflowAction =
@@ -409,7 +427,7 @@ export type WorkflowAction =
       kind: "invoke-role";
       role: "navigator" | "driver";
       story: string;
-      buildMode?: "review" | "refactor" | "assess" | "repair" | "assess-deploy" | "refactor-deploy" | "assess-refactor" | "refactor-superseded" | "green-superseded";
+      buildMode?: "review" | "refactor" | "assess" | "repair" | "assess-deploy" | "refactor-deploy" | "assess-refactor" | "refactor-superseded" | "green-superseded" | "reauthor";
       ac?: string;
     }
   // FEATURE-ship deploy-verify self-heal: the assess (navigator) / scope (driver)
@@ -425,6 +443,10 @@ export type WorkflowAction =
   | { kind: "await-acceptance"; story: string }
   | { kind: "accept"; story: string }
   | { kind: "complete"; story: string; laneExit?: boolean }
+  // Close a SURGICAL post-acceptance repair: the added covering test is built + green,
+  // so restore the (still-accepted) story to done and free the lane (`pipeline
+  // complete-repair`). The legible opposite of `revise`/`accept`: no teardown, no re-merge.
+  | { kind: "complete-repair"; story: string }
   | { kind: "feature-complete" }
   | { kind: "deploy" }
   | { kind: "approve-deploy-gate" }
@@ -559,6 +581,9 @@ export function actionLane(action: WorkflowAction): ActionLane {
       // fan-out hollow (the serial-first AC completing the story, so sibling lanes built nothing).
       // A top-level (non-lane) complete stays "build" and IS performed → the story is marked done.
       return action.laneExit ? "done" : "build";
+    case "complete-repair":
+      // The surgical repair closes on the build lane (same place accept/complete live).
+      return "build";
     case "feature-complete":
       return "coarse";
     case "deploy":

@@ -11,7 +11,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { checkTestSmells, AUTHOR_LAYER_TEST_SMELLS } from "../../consort/architecture/test-smell-clean.js";
+import { checkTestSmells, AUTHOR_LAYER_TEST_SMELLS, RESILIENCE_TEST_SMELLS, resilienceViolations, e2eRereadWithoutConfirmation, e2eTimingDependentWait, e2eOutOfBandDbRead, pyMigrationIdleTransaction } from "../../consort/architecture/test-smell-clean.js";
 import { beginNextPendingCycle, greenOpenCycle, type GreenVerifier } from "../../consort/pipeline/cycle-record.js";
 
 const tmpDirs: string[] = [];
@@ -438,7 +438,7 @@ describe("checkTestSmells: dropped-column-dangling-reference", () => {
   });
 });
 
-describe("checkTestSmells: the three migration/aggregate detectors", () => {
+describe("checkTestSmells: the migration/aggregate detectors", () => {
   it("whole-table-aggregate: flags an ABSOLUTE whole-table count with no scope/delta, not a scoped or delta one", () => {
     const dir = mkProject();
     write(dir, "alembic/versions/0001_create.py", `def upgrade():\n    op.create_table("stock_records")\n`);
@@ -461,7 +461,7 @@ describe("checkTestSmells: the three migration/aggregate detectors", () => {
     expect(checkTestSmells({ projectDir: dir3 }).clean).toBe(true);
   });
 
-  it("migration-marker-presence: flags a downgrade without @pytest.mark.migration, not a marked or forward-only test", () => {
+  it("migration-marker-presence: flags a downgrade OR an upgrade/ALTER without @pytest.mark.migration (not a marked test, not conftest)", () => {
     const dir = mkProject();
     write(dir, "tests/test_reversible.py",
       `def test_reversible():\n    command.downgrade(Config(ini), "-1")\n    command.upgrade(Config(ini), "head")\n`);
@@ -474,7 +474,24 @@ describe("checkTestSmells: the three migration/aggregate detectors", () => {
       `import pytest\n\n@pytest.mark.migration\ndef test_reversible():\n    command.downgrade(Config(ini), "-1")\n`);
     expect(checkTestSmells({ projectDir: dir2 }).clean).toBe(true);
 
-    // A forward-only restore (upgrade head, no downgrade) is idempotent – NOT the smell.
+    // UPGRADE/ALTER migration test (the F6/S1 NFR8 T67 class: read, then h.upgrade_head() runs an
+    // ADD COLUMN, then read again) WITHOUT the marker — previously MISSED by the downgrade-only regex,
+    // so it ran in the main `not migration` verify pass and deadlocked on a concurrent-connection lock.
+    // Now flagged, so it is routed to the isolated ephemeral-branch pass.
+    const dir4 = mkProject();
+    write(dir4, "tests/test_expand_backfill.py",
+      `def test_nfr8_reads_same(client):\n    before = client.get("/api/stock-records")\n    h.upgrade_head()\n    after = client.get("/api/stock-records")\n`);
+    const up = checkTestSmells({ projectDir: dir4 });
+    expect(up.clean).toBe(false);
+    expect(up.violations.some((v) => v.smell === "migration-marker-presence")).toBe(true);
+
+    // The SAME upgrade test WITH the marker is clean (the verify harness routes it to its own branch).
+    const dir5 = mkProject();
+    write(dir5, "tests/test_expand_backfill.py",
+      `import pytest\n\n@pytest.mark.migration\ndef test_nfr8_reads_same(client):\n    h.upgrade_head()\n`);
+    expect(checkTestSmells({ projectDir: dir5 }).clean).toBe(true);
+
+    // conftest.py's command.upgrade("head") is the per-test restore FIXTURE, not a test — EXCLUDED.
     const dir3 = mkProject();
     write(dir3, "tests/conftest.py",
       `def restore():\n    command.upgrade(Config(ini), "head")\n`);
@@ -503,6 +520,37 @@ describe("checkTestSmells: the three migration/aggregate detectors", () => {
     write(dir3, "tests/test_reverse.py",
       `import pytest\n\n@pytest.mark.migration\ndef test_reversible():\n    _run_alembic("downgrade", "-1")\n    _run_alembic("upgrade", "head")\n    assert schema_recreated()\n`);
     expect(checkTestSmells({ projectDir: dir3 }).violations.some(v => v.smell === "relative-migration-revision")).toBe(false);
+  });
+
+  it("migration-creator-uniqueness: flags a bare-name migration finder asserting len == 1, not a create-op finder or single-head check", () => {
+    // The F2/S3 ix_stock_adjustments_* class: a reversibility test LOCATES the creating migration
+    // by matching the BARE table name across revisions and asserts exactly one match. A later
+    // story's additive index migration also names the table → len(owners) == 2 → perma-red.
+    const dir = mkProject();
+    write(dir, "tests/test_adjustments_migration.py",
+      `import pytest\nfrom alembic.script import ScriptDirectory\nfrom pathlib import Path\n\n@pytest.mark.migration\ndef test_round_trip():\n    script = ScriptDirectory.from_config(cfg)\n    owners = [s for s in script.walk_revisions() if "stock_adjustments" in Path(s.path).read_text()]\n    assert len(owners) == 1\n    command.downgrade(cfg, owners[0].down_revision)\n    command.upgrade(cfg, "head")\n`);
+    const bad = checkTestSmells({ projectDir: dir });
+    expect(bad.clean).toBe(false);
+    expect(bad.violations.some(v => v.smell === "migration-creator-uniqueness")).toBe(true);
+    expect(bad.violations.find(v => v.smell === "migration-creator-uniqueness")!.detail).toMatch(/op\.create_table/);
+
+    // The fix: key on the CREATE OP via the CONSTANT-SAFE two-token form (require BOTH "create_table"
+    // AND the table name). A literal `op.create_table("stock_adjustments")` predicate would match ZERO
+    // files under the alembic constant idiom (`TABLE = "stock_adjustments"; op.create_table(TABLE)`),
+    // so the exemption keys on the bare `create_table` token, not a `(`-anchored call.
+    const dir2 = mkProject();
+    write(dir2, "tests/test_adjustments_migration.py",
+      `import pytest\nfrom alembic.script import ScriptDirectory\nfrom pathlib import Path\n\n@pytest.mark.migration\ndef test_round_trip():\n    script = ScriptDirectory.from_config(cfg)\n    owners = [s for s in script.walk_revisions() if "create_table" in (src := Path(s.path).read_text()) and "stock_adjustments" in src]\n    assert len(owners) == 1\n    command.downgrade(cfg, owners[0].down_revision)\n`);
+    expect(checkTestSmells({ projectDir: dir2 }).violations.some(v => v.smell === "migration-creator-uniqueness")).toBe(false);
+
+    // A legitimate alembic single-head check (len(get_heads()) == 1) is NOT this smell.
+    const dir3 = mkProject();
+    write(dir3, "tests/test_single_head.py",
+      `from alembic.script import ScriptDirectory\n\ndef test_single_head():\n    script = ScriptDirectory.from_config(cfg)\n    heads = script.get_heads()\n    assert len(heads) == 1\n`);
+    expect(checkTestSmells({ projectDir: dir3 }).violations.some(v => v.smell === "migration-creator-uniqueness")).toBe(false);
+
+    // Driver-fixable (narrow to the create op), so NOT an author-layer re-author class.
+    expect(AUTHOR_LAYER_TEST_SMELLS.has("migration-creator-uniqueness" as never)).toBe(false);
   });
 
   it("pytest-bdd-parse-conversion: flags a parse() step pattern using !r/!s/!a, not a spec-only or quoted pattern", () => {
@@ -685,6 +733,334 @@ describe("greenOpenCycle: a smell-laden test is caught proactively at GREEN", ()
     expect(r.needsAssess).toBeFalsy(); // deterministic — NOT routed to the Navigator assess
     expect(r.escalation?.source).toBe("test-authoring-smell");
     expect(r.escalation?.reason).toMatch(/--against|RE-AUTHOR/);
+  });
+});
+
+describe("e2e-reread-without-confirmation (resilience family — the F5 -> F2 @T78 shape, verbatim from the bed)", () => {
+  // T78: assert the (optimistic) value, reload, re-assert — with NO confirmed signal before the reload.
+  const T78 = [
+    `test("inline adjust persists across reload @T78", async ({ page }) => {`,
+    `  const row = await adjustInline(page, sku);`,
+    `  await expect(row.getByTestId("stock-cell-quantity")).toHaveText("7");`,
+    `  await page.reload();`,
+    `  await expect(rowFor(page, sku).getByTestId("stock-cell-quantity")).toHaveText("7");`,
+    `});`,
+  ];
+  it("FLAGS T78: a persistence round-trip (assert -> reload -> re-assert) with no confirmed signal before the reload", () => {
+    expect(e2eRereadWithoutConfirmation(T78)).toEqual([4]); // the `await page.reload();` line
+  });
+
+  it("also flags the goto-back variant (re-read via navigation, not only reload)", () => {
+    const gotoVariant = [
+      `test("adjust persists when you navigate back", async ({ page }) => {`,
+      `  await adjustInline(page, sku);`,
+      `  await expect(row.getByTestId("stock-cell-quantity")).toHaveText("7");`,
+      `  await page.goto("/");`,
+      `  await expect(rowFor(page, sku).getByTestId("stock-cell-quantity")).toHaveText("7");`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(gotoVariant)).toEqual([4]);
+  });
+
+  it("does NOT flag the resilient sibling that awaits the success flash before trusting the value (T76 shape, no reload)", () => {
+    const T76 = [
+      `test("inline adjust settles to the server-confirmed quantity @T76", async ({ page }) => {`,
+      `  const row = await adjustInline(page, sku);`,
+      `  await expect(row.getByTestId("stock-cell-quantity")).toHaveText("7");`,
+      `  await expect(row).toHaveAttribute("data-flash", "success");`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(T76)).toEqual([]);
+  });
+
+  it("does NOT flag a reload that FOLLOWS a confirmed signal (T91: awaits the *-error status before reloading)", () => {
+    const T91 = [
+      `test("inline adjust rejected inline and rolls back @T91", async ({ page }) => {`,
+      `  await row.getByTestId("stock-adjust-submit").click();`,
+      `  await expect(row.getByTestId("stock-adjust-error")).toHaveText("Quantity would go below zero");`,
+      `  await expect(row.getByTestId("stock-cell-quantity")).toHaveText("10");`,
+      `  await page.reload();`,
+      `  await expect(rowFor(page, sku).getByTestId("stock-cell-quantity")).toHaveText("10");`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(T91)).toEqual([]);
+  });
+
+  it("does NOT flag a FORWARD navigation to perform a write, when the real re-read IS confirmed (T49 shape, verbatim from the bed F6/S2)", () => {
+    // A resilient persistence test: read an initial count on "/", navigate to the form, write,
+    // AWAIT the server-confirmed signal (waitForResponse 201 + success flash), THEN go back to "/"
+    // and re-assert. The `goto("/stock/new")` is forward navigation to do the write — NOT a re-read.
+    // The detector must not pair that goto's "before" (the initial count read) with the final
+    // re-assert that belongs to the confirmed re-read: a confirm / a later re-read sits between them.
+    const T49 = [
+      `test("filing a nonconforming record raises integrity-count by exactly one after reload @T49", async ({ page }) => {`,
+      `  await page.goto("/");`,
+      `  const count = page.getByTestId("integrity-probe").getByTestId("integrity-count");`,
+      `  await expect(count).toHaveText(/^\\d+$/);`,
+      `  const prior = Number(await count.textContent());`,
+      `  await page.goto("/stock/new");`,
+      `  await page.getByTestId("stock-record-sku").fill("PRB-x");`,
+      `  const written = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/stock-records");`,
+      `  await page.getByTestId("stock-record-submit").click();`,
+      `  expect((await written).status()).toBe(201);`,
+      `  await expect(page.getByTestId("stock-record-success")).toBeVisible();`,
+      `  await page.goto("/");`,
+      `  await expect(page.getByTestId("integrity-probe").getByTestId("integrity-count")).toHaveText(String(prior + 1));`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(T49)).toEqual([]);
+  });
+
+  it("does NOT flag when the write is confirmed inside a CALLED HELPER before the re-read (bed F6/S1 T29: file() awaits the success seam)", () => {
+    // The resilient ENCAPSULATION pattern: a `file()` helper POSTs + awaits waitForResponse + the
+    // *-success seam, the test calls it, then re-reads. The confirmation is in the helper, not inline —
+    // the detector must credit the helper call or it false-positives on a correctly-resilient test (the
+    // spurious HIL no re-author could clear). Verbatim shape from the bed.
+    const helperConfirmed = [
+      `async function file(page, sku, code = "") {`,
+      `  await page.goto("/stock/new");`,
+      `  const written = page.waitForResponse((r) => r.request().method() === "POST" && r.ok());`,
+      `  await page.getByTestId("stock-record-submit").click();`,
+      `  await written;`,
+      `  await expect(page.getByTestId("stock-record-success")).toBeVisible();`,
+      `}`,
+      `test("row with tracking code loads on / and detail @T29", async ({ page }) => {`,
+      `  await file(page, sku, code);`,
+      `  await page.goto("/");`,
+      `  await expect(row.getByTestId("row-tracking-code")).toContainText(code);`,
+      `  await page.goto(\`/sku/\${sku}?location=A-01\`);`,
+      `  await expect(page.getByTestId("detail-tracking-code")).toContainText(code);`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(helperConfirmed)).toEqual([]);
+  });
+
+  it("STILL flags a non-resilient test even when some confirming helper is DEFINED but NOT called before the re-read", () => {
+    // Crediting helpers must not blind the detector: the confirming helper exists in the file but this
+    // test never calls it before the raced re-read, so the round-trip is still non-resilient.
+    const definedbutUncalled = [
+      `async function file(page, sku) {`,
+      `  await page.getByTestId("stock-record-submit").click();`,
+      `  await expect(page.getByTestId("stock-record-success")).toBeVisible();`,
+      `}`,
+      `test("inline adjust persists across reload @T78", async ({ page }) => {`,
+      `  const row = await adjustInline(page, sku);`,
+      `  await expect(row.getByTestId("stock-cell-quantity")).toHaveText("7");`,
+      `  await page.reload();`,
+      `  await expect(rowFor(page, sku).getByTestId("stock-cell-quantity")).toHaveText("7");`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(definedbutUncalled)).toEqual([8]); // the `await page.reload();` line
+  });
+
+  it("does NOT flag a setup goto / read-only reload with no optimistic pre-assertion (a reachability check)", () => {
+    const readOnly = [
+      `test("about page survives a reload", async ({ page }) => {`,
+      `  await page.goto("/about");`,
+      `  await page.reload();`,
+      `  await expect(page.getByRole("heading")).toHaveText("About");`,
+      `});`,
+    ];
+    expect(e2eRereadWithoutConfirmation(readOnly)).toEqual([]);
+  });
+});
+
+describe("e2e-timing-dependent-wait (resilience family — sleep-and-hope)", () => {
+  it("FLAGS a fixed-duration waitForTimeout and a bare sleep()", () => {
+    const flaky = [
+      `test("eventually shows the toast", async ({ page }) => {`,
+      `  await submit(page);`,
+      `  await page.waitForTimeout(1000);`,
+      `  await expect(page.getByTestId("toast")).toBeVisible();`,
+      `  await sleep(500);`,
+      `});`,
+    ];
+    expect(e2eTimingDependentWait(flaky)).toEqual([3, 5]);
+  });
+
+  it("does NOT flag a condition wait (waitForResponse / auto-waiting expect)", () => {
+    const resilient = [
+      `test("shows the toast", async ({ page }) => {`,
+      `  await Promise.all([page.waitForResponse("**/api/x"), submit(page)]);`,
+      `  await expect(page.getByTestId("toast")).toBeVisible();`,
+      `});`,
+    ];
+    expect(e2eTimingDependentWait(resilient)).toEqual([]);
+  });
+});
+
+describe("e2e-out-of-band-db-read (resilience family — the F6/S2 @T36 integrity-probe cross-DB shape)", () => {
+  it("FLAGS a dbCount() that shells out via `uv run python` + SessionLocal (verbatim from the bed)", () => {
+    // The exact T36 shape: a child-process shell-out reads a SEPARATE DB to get the expected value.
+    const T36 = [
+      `const dbCount = (): number =>`,
+      `  Number(`,
+      `    execFileSync(`,
+      `      "uv",`,
+      `      ["run", "--project", "..", "python", "-c",`,
+      `       "from app.database import SessionLocal; import sqlalchemy as sa; print(SessionLocal().execute(sa.text('SELECT COUNT(*) FROM stock_records WHERE batch IS NULL')).scalar_one())"],`,
+      `      { encoding: "utf8", cwd: ".." },`,
+      `    ).trim(),`,
+      `  );`,
+    ];
+    // The exec call line (line 3) is flagged — its region reaches a DB (uv/python/SessionLocal/SELECT).
+    expect(e2eOutOfBandDbRead(T36)).toContain(3);
+  });
+
+  it("FLAGS a direct node-postgres client opened inside the spec", () => {
+    const directPg = [
+      `import { Pool } from "pg";`,
+      `test("count matches @T99", async ({ page }) => {`,
+      `  const pool = new Pool({ connectionString: process.env.DATABASE_URL });`,
+      `  const { rows } = await pool.query("SELECT COUNT(*) FROM stock_records");`,
+      `  await expect(page.getByTestId("count")).toHaveText(String(rows[0].count));`,
+      `});`,
+    ];
+    expect(e2eOutOfBandDbRead(directPg)).toContain(3); // the `new Pool(` line
+  });
+
+  it("does NOT flag the resilient sibling that reads expected from the /api response (the T38 shape)", () => {
+    const T38 = [
+      `test("integrity-total shows the live total @T38", async ({ page, request, baseURL }) => {`,
+      `  await seed(request, baseURL);`,
+      `  const respP = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/integrity-probe");`,
+      `  await page.goto("/integrity");`,
+      `  const body = await (await respP).json();`,
+      `  await expect(page.getByTestId("integrity-total")).toHaveText(\`of \${body.total} records\`);`,
+      `});`,
+    ];
+    expect(e2eOutOfBandDbRead(T38)).toEqual([]);
+  });
+
+  it("does NOT flag seeding/asserting through the app over /api (request.post, fetch)", () => {
+    const throughApp = [
+      `test("seeds then shows @T40", async ({ page, request, baseURL }) => {`,
+      `  const r = await request.post(\`\${baseURL}/api/stock-records\`, { data: { sku: "X" } });`,
+      `  expect(r.status()).toBe(201);`,
+      `  await page.goto("/");`,
+      `  await expect(page.getByTestId("row")).toBeVisible();`,
+      `});`,
+    ];
+    expect(e2eOutOfBandDbRead(throughApp)).toEqual([]);
+  });
+
+  it("does NOT flag spawning the app server (uvicorn) — the legit Playwright webServer boot, not a DB read", () => {
+    // The false positive the live reprove surfaced: `uv run uvicorn app.main:app --port N` STARTS the app.
+    const serverBoot = [
+      `const server = spawn("uv", ["run", "--project", "..", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(bp)], {`,
+      `  encoding: "utf8",`,
+      `});`,
+    ];
+    expect(e2eOutOfBandDbRead(serverBoot)).toEqual([]);
+  });
+
+  it("FLAGS a `python -c` probe even when the SQL lives in a referenced variable", () => {
+    // integrity-probe-zero.spec.ts:9 shape — the args region shows only `"python", "-c", code`.
+    const varScript = [
+      `const code = "from app.database import SessionLocal; print(...)";`,
+      `const n = execFileSync("uv", ["run", "--project", "..", "python", "-c", code], { encoding: "utf8", cwd: ".." });`,
+    ];
+    expect(e2eOutOfBandDbRead(varScript)).toContain(2); // the execFileSync line
+  });
+});
+
+describe("migration-idle-transaction (resilience family — the F2/S1 T13 IdleInTransactionSessionTimeout shape)", () => {
+  it("FLAGS a round-trip test that holds a snapshot() read open across command.upgrade (verbatim from the bed)", () => {
+    const lines = [
+      `def snapshot(session):`,
+      `    return session.execute(text("select count(*) from stock_records")).all()`,
+      ``,
+      `def test_stock_records_survive_adjustments_migration_round_trip(db_session):`,
+      `    before = snapshot(db_session)`,
+      `    command.upgrade(cfg, "head")`,
+      `    command.downgrade(cfg, "-1")`,
+      `    after = snapshot(db_session)`,
+      `    assert before == after`,
+    ];
+    // the open read (via snapshot, which never commits) races the upgrade at line 6
+    expect(pyMigrationIdleTransaction(lines)).toEqual([6]);
+  });
+
+  it("also flags an INLINE session read held across the migration", () => {
+    const lines = [
+      `def test_round_trip(db_session):`,
+      `    rows = db_session.execute(text("select 1")).all()`,
+      `    command.upgrade(cfg, "head")`,
+      `    assert rows`,
+    ];
+    expect(pyMigrationIdleTransaction(lines)).toEqual([3]);
+  });
+
+  it("does NOT flag when the read is rolled back before the migration (inline hygiene)", () => {
+    const lines = [
+      `def test_round_trip(db_session):`,
+      `    before = db_session.execute(text("select count(*) from stock_records")).all()`,
+      `    db_session.rollback()`,
+      `    command.upgrade(cfg, "head")`,
+      `    command.downgrade(cfg, "-1")`,
+      `    assert before is not None`,
+    ];
+    expect(pyMigrationIdleTransaction(lines)).toEqual([]);
+  });
+
+  it("does NOT flag when snapshot() rolls back internally (the resilient helper the re-author produces)", () => {
+    const lines = [
+      `def snapshot(session):`,
+      `    rows = session.execute(text("select count(*) from stock_records")).all()`,
+      `    session.rollback()`,
+      `    return rows`,
+      ``,
+      `def test_round_trip(db_session):`,
+      `    before = snapshot(db_session)`,
+      `    command.upgrade(cfg, "head")`,
+      `    after = snapshot(db_session)`,
+      `    assert before == after`,
+    ];
+    expect(pyMigrationIdleTransaction(lines)).toEqual([]);
+  });
+
+  it("does NOT flag a short-lived `with engine.connect()` read (auto-closed, no idle tx)", () => {
+    const lines = [
+      `def test_round_trip(engine):`,
+      `    with engine.connect() as c:`,
+      `        before = c.execute(text("select 1")).all()`,
+      `    command.upgrade(cfg, "head")`,
+      `    assert before`,
+    ];
+    expect(pyMigrationIdleTransaction(lines)).toEqual([]);
+  });
+
+  it("does NOT flag a non-migration test that reads a session (needs BOTH a migration + an open read)", () => {
+    const lines = [
+      `def test_adjust_level(db_session):`,
+      `    db_session.execute(text("insert into stock_records ..."))`,
+      `    db_session.commit()`,
+      `    assert db_session.execute(text("select 1")).scalar() == 1`,
+    ];
+    expect(pyMigrationIdleTransaction(lines)).toEqual([]);
+  });
+});
+
+describe("the test-RESILIENCE family routes the AUTO Navigator reauthor turn (NOT HIL / author-layer, NOT Driver)", () => {
+  it("the resilience smells are in RESILIENCE_TEST_SMELLS and NOT in AUTHOR_LAYER_TEST_SMELLS", () => {
+    expect(RESILIENCE_TEST_SMELLS.has("e2e-reread-without-confirmation")).toBe(true);
+    expect(RESILIENCE_TEST_SMELLS.has("e2e-timing-dependent-wait")).toBe(true);
+    expect(RESILIENCE_TEST_SMELLS.has("migration-idle-transaction")).toBe(true);
+    expect(RESILIENCE_TEST_SMELLS.has("e2e-out-of-band-db-read")).toBe(true);
+    // NOT author-layer: author-layer HIL-escalates; resilience smells auto-route the Navigator reauthor turn.
+    expect(AUTHOR_LAYER_TEST_SMELLS.has("e2e-reread-without-confirmation")).toBe(false);
+    expect(AUTHOR_LAYER_TEST_SMELLS.has("e2e-timing-dependent-wait")).toBe(false);
+    expect(AUTHOR_LAYER_TEST_SMELLS.has("e2e-out-of-band-db-read")).toBe(false);
+  });
+  it("resilienceViolations filters a scan to just the resilience smells", () => {
+    const result = {
+      clean: false,
+      violations: [
+        { smell: "e2e-reread-without-confirmation" as const, file: "a.spec.ts", line: 1, text: "", detail: "" },
+        { smell: "loose-locator" as const, file: "a.spec.ts", line: 2, text: "", detail: "" },
+      ],
+    };
+    expect(resilienceViolations(result).map((v) => v.smell)).toEqual(["e2e-reread-without-confirmation"]);
   });
 });
 

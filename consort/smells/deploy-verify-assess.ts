@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { findFeatureDir } from "../../consort/config/consort-paths.js";
-import { collectDroppedColumns, liveReferenceLines } from "../architecture/test-smell-clean.js";
+import { collectDroppedColumns, liveReferenceLines, checkTestSmells, AUTHOR_LAYER_TEST_SMELLS } from "../architecture/test-smell-clean.js";
 
 /**
  * Parse pytest "FAILED <nodeid>" / "ERROR <nodeid>" lines from the combined
@@ -33,6 +33,42 @@ export function parseFailedNodeIds(output: string): string[] {
     }
   }
   return ids;
+}
+
+/**
+ * A RUNNER-AGNOSTIC digest of the failing lines in a verify run's captured output. `parseFailedNodeIds`
+ * only recognizes pytest ids (`FAILED <path>::<test>`), so a CLIENT (vitest) or Playwright failure yields
+ * nothing — and the terminal deploy-verify escalation then carried a blind output TAIL that a later
+ * passing file's output had already scrolled the failure out of, losing the failing test's identity (the
+ * reason a client deploy-verify HIL was undiagnosable). This scans the WHOLE output for the failure
+ * markers each runner emits — pytest `FAILED/ERROR <id>`, vitest file-level `FAIL <file>` / failed-file
+ * pointer `❯ <file>` / per-test `× name`, a `Failed Tests` banner, and assertion detail
+ * (`AssertionError`, `Expected…Received`, `Unable to find`, Playwright `Timed out … waiting`) — strips
+ * ANSI, dedups, and caps. Pure. Empty only when the output truly carries no recognizable failure line.
+ */
+export function verifyFailureDigest(output: string, cap = 60): string[] {
+  const markers: RegExp[] = [
+    /^(?:FAILED|ERROR)\s+\S+::/, // pytest node id
+    /^\s*FAIL\s+\S+\.(?:tsx?|jsx?|spec\.[a-z]+)/i, // vitest/playwright file-level fail
+    /^\s*❯\s+\S+\.(?:tsx?|jsx?)/, // vitest failed-file pointer
+    /^\s*(?:×|✗|✘)\s+\S/, // per-test fail glyph
+    /Failed Tests/, // vitest failed-tests banner
+    /\bAssertionError\b|\bExpected\b.*\bReceived\b|Unable to find|Timed out .*waiting/, // assertion detail
+  ];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of output.split("\n")) {
+    // eslint-disable-next-line no-control-regex
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC (\u001b) is required to strip ANSI colour codes
+    const line = raw.replace(/\u001b\[[0-9;]*m/g, "").trim(); // strip ANSI colour codes
+    if (!line) continue;
+    if (markers.some((re) => re.test(line)) && !seen.has(line)) {
+      seen.add(line);
+      out.push(line);
+      if (out.length >= cap) break;
+    }
+  }
+  return out;
 }
 
 /**
@@ -79,6 +115,47 @@ export function classifyDeployVerifySupersession(
   return out;
 }
 
+/**
+ * Classify which of the deploy-verify FAILING node-ids are a DRIVER-FIXABLE TEST-AUTHORING
+ * SMELL: their test file carries a deterministic `checkTestSmells` finding that is NOT an
+ * AUTHOR_LAYER (re-author-only) class — e.g. an over-broad migration-creator finder asserting
+ * `len == 1` (`migration-creator-uniqueness`), a whole-table aggregate, a loose locator. These
+ * fail the full-feature deploy-verify DETERMINISTICALLY (they do NOT pass in isolation, and need
+ * no dropped column), so neither the contamination nor the supersession classifier catches them —
+ * yet the APP is correct and the fix is a known localized test edit the Driver can apply. Returns
+ * one entry per failing node-id whose file carries such a smell, carrying the smell + its fix (the
+ * ground the Navigator's assess turn confirms against and the Driver applies). AUTHOR_LAYER smells
+ * (reversible-invariant-round-trip, relative-migration-revision, unpinned-schema-diff-baseline) are
+ * EXCLUDED: they need re-authoring, not a surgical repair, so they stay on the terminal-HIL path.
+ * Pure: delegates to the single-source `checkTestSmells` (no re-implemented detection here).
+ */
+export function classifyDeployVerifyTestSmell(
+  failingNodeIds: string[],
+  projectDir: string,
+  migrationDirs: string[],
+): { node_id: string; smell: string; fix: string }[] {
+  if (failingNodeIds.length === 0) return [];
+  let violations: ReturnType<typeof checkTestSmells>["violations"];
+  try {
+    violations = checkTestSmells({ projectDir, migrationDirs }).violations;
+  } catch {
+    return []; // a guard error is advisory, never a false self-heal (nor a false escalate)
+  }
+  // Map each flagged FILE to its first Driver-fixable (non-author-layer) smell + fix.
+  const fixableByFile = new Map<string, { smell: string; fix: string }>();
+  for (const v of violations) {
+    if (AUTHOR_LAYER_TEST_SMELLS.has(v.smell)) continue;
+    if (!fixableByFile.has(v.file)) fixableByFile.set(v.file, { smell: v.smell, fix: v.detail });
+  }
+  const out: { node_id: string; smell: string; fix: string }[] = [];
+  for (const nodeId of failingNodeIds) {
+    const file = nodeId.split("::")[0];
+    const hit = file ? fixableByFile.get(file) : undefined;
+    if (hit) out.push({ node_id: nodeId, smell: hit.smell, fix: hit.fix });
+  }
+  return out;
+}
+
 export interface DeployVerifyAssessMarker {
   version: 1;
   /** The story this contamination marker belongs to, or absent for a
@@ -89,14 +166,22 @@ export interface DeployVerifyAssessMarker {
    *  `"contamination"` (shared-state: the failing tests PASS in isolation; scope
    *  them to own their DB state). `"supersession"` = the failing tests reference a
    *  column this feature's CONTRACT migration DROPPED, so they fail at HEAD (they
-   *  do NOT pass in isolation) and are stale – refactor the stale reference. Both
-   *  route the same assess -> scope -> refactor machinery; only the directive
-   *  framing + the Driver's edit differ. Absent preserves the pre-supersession
-   *  byte-identical contamination behavior. */
-  kind?: "contamination" | "supersession";
+   *  do NOT pass in isolation) and are stale – refactor the stale reference.
+   *  `"test-smell"` = the failing tests' FILE carries a deterministic, DRIVER-FIXABLE
+   *  authoring smell (a non-AUTHOR_LAYER `checkTestSmells` finding, e.g. an over-broad
+   *  migration-creator finder asserting `len == 1`) — they fail deterministically (NOT
+   *  contamination, NOT a dropped column), but the APP is correct and the fix is a known
+   *  localized test edit. All three route the same assess -> scope -> refactor machinery;
+   *  only the directive framing + the Driver's edit differ. Absent preserves the
+   *  pre-supersession byte-identical contamination behavior. */
+  kind?: "contamination" | "supersession" | "test-smell";
   /** For a `supersession` marker: the contract-dropped columns the failing tests
    *  reference (the ground the Navigator's assess turn confirms against). */
   dropped_columns?: string[];
+  /** For a `test-smell` marker: per failing test file, the deterministic smell the
+   *  `checkTestSmells` guard found + its fix (the ground the Navigator's assess turn
+   *  confirms against, and the Driver applies). */
+  smell_fixes?: { node_id: string; smell: string; fix: string }[];
   /** The pytest node-ids that failed in the full suite – for a contamination
    *  marker the ones the classifier found PASS in isolation; for a supersession
    *  marker the ones referencing a dropped column. The tests to scope/refactor. */
@@ -193,12 +278,18 @@ export function writeDeployVerifyAssessMarker(
   featureId: string,
   storyId: string | undefined,
   failingNodeIds: string[],
-  opts?: { kind?: "contamination" | "supersession"; droppedColumns?: string[]; failureOutput?: string },
+  opts?: {
+    kind?: "contamination" | "supersession" | "test-smell";
+    droppedColumns?: string[];
+    smellFixes?: { node_id: string; smell: string; fix: string }[];
+    failureOutput?: string;
+  },
 ): string | undefined {
   const file = markerPath(consortDir, featureId, storyId);
   if (!file) return undefined;
   const prior = readDeployVerifyAssessMarker(consortDir, featureId, storyId);
   const supersession = opts?.kind === "supersession";
+  const testSmell = opts?.kind === "test-smell";
   // Carry a BOUNDED tail of the observed failure so the marker (and the assess
   // directive built from it) stays readable; the tail holds the pytest short
   // summary + the last FAILURES blocks, which is what names the real cause.
@@ -207,7 +298,9 @@ export function writeDeployVerifyAssessMarker(
     version: 1,
     ...(storyId ? { story_id: storyId } : {}),
     ...(supersession ? { kind: "supersession" as const } : {}),
+    ...(testSmell ? { kind: "test-smell" as const } : {}),
     ...(supersession && opts?.droppedColumns?.length ? { dropped_columns: opts.droppedColumns } : {}),
+    ...(testSmell && opts?.smellFixes?.length ? { smell_fixes: opts.smellFixes } : {}),
     failing_node_ids: failingNodeIds,
     ...(failureTail ? { failure_output: failureTail } : {}),
     assessed: false,

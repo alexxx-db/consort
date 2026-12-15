@@ -92,6 +92,9 @@ export interface StoryArtifactProbe {
   /** The open AC whose GREEN verify failed + has not yet been assessed, or null
    *  (drives the reactive Navigator assess turn). */
   assessGreenFailureAc(story: string): string | null;
+  /** The open AC the GREEN smell gate flagged with an UNSPENT test-RESILIENCE reauthor
+   *  marker, or null (drives the Navigator RE-AUTHOR turn). */
+  reauthorResilienceAc(story: string): string | null;
   /** The open AC the Navigator assessed as a DRIVER-FIXABLE regression (recorded a
    *  fix directive), repair not yet consumed, or null (drives the Driver repair turn). */
   repairRegressionFixAc(story: string): string | null;
@@ -268,6 +271,7 @@ function storyView(
       reviewStoryPending: probe.reviewPending(id),
       refactorStoryPending: probe.refactorPending(id),
       assessGreenAc: probe.assessGreenFailureAc(id),
+      reauthorResilienceAc: probe.reauthorResilienceAc(id),
       repairRegressionAc: probe.repairRegressionFixAc(id),
       greenSupersededAc: probe.greenSupersededFailureAc(id),
       specDefectAc: probe.specDefectAc(id),
@@ -288,6 +292,11 @@ function storyView(
       refactorVerifyAssessEligible: probe.refactorVerifyAssessEligible(id),
       refactorVerifyRefactorPending: probe.refactorVerifyRefactorPending(id),
       accepted,
+      // A surgical post-acceptance repair is pending: the repair CLI recorded the gap +
+      // claimed the lane. nextBuildAction routes the Navigator-RED -> Driver-GREEN of the
+      // one appended covering test, then complete-repair. Read straight off the pipeline
+      // (durable), not the probe — the marker is pipeline state, not an on-disk cycle.
+      repairPending: e.repair != null && e.repair.status === "pending",
     },
   };
 }

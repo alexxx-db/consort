@@ -86,6 +86,10 @@ describe("renderThemeRootCss: generates the :root token block FROM the guide", (
     for (const m of css.matchAll(/^\s*(--[\w-]+):\s*(.+);$/gm)) {
       parsed[m[1]] = m[2];
     }
+    // --consort-lockup is a derived CHROME token (the fixed "Made with Consort" footer wordmark),
+    // deliberately NOT part of the guide's declared contract (designGuideToCssVars), so the adherence
+    // gate ignores it; drop it before comparing the declared set round-trips exactly.
+    delete parsed["--consort-lockup"];
     expect(parsed).toEqual(designGuideToCssVars(GUIDE));
     // And that map, fed to the adherence checker as the rendered side, passes.
     expect(checkTokenAdherence(designGuideToCssVars(GUIDE), parsed).ok).toBe(true);
@@ -359,6 +363,22 @@ describe("checkComponentVocabularyDefined: the guide's component classes must be
 
   it("trivially ok when the guide declares no component classes", () => {
     expect(checkComponentVocabularyDefined([], "").ok).toBe(true);
+  });
+
+  it("resolves EACH token of a multi-class declaration against global.css (no false 'missing' on a compound class)", () => {
+    // A guide `components[].class` of "pill pill--new-to-verify" applies two classes.
+    // Both defined -> ok. Matching the whole string as one selector (the old bug) built
+    // `.pill pill--new-to-verify` (a space-containing selector) and never matched, so it
+    // false-flagged a compound class whose parts are both present.
+    const css = ".pill { display: inline-flex; }\n.pill--new-to-verify { color: var(--color-gain); }\n.pill--to-be-retired { color: var(--color-loss); }";
+    expect(checkComponentVocabularyDefined(["pill pill--new-to-verify", "pill pill--to-be-retired"], css).ok).toBe(true);
+  });
+
+  it("still flags a MISSING token inside a multi-class declaration, and reports it token-level", () => {
+    const css = ".pill { display: inline-flex; }\n.pill--new-to-verify { color: var(--color-gain); }"; // pill--to-be-retired absent
+    const r = checkComponentVocabularyDefined(["pill pill--new-to-verify", "pill pill--to-be-retired"], css);
+    expect(r.ok).toBe(false);
+    expect(r.missing).toEqual(["pill--to-be-retired"]); // the defined tokens (pill, pill--new-to-verify) are not reported
   });
 });
 

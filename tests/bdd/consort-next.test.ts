@@ -191,6 +191,21 @@ describe("durable phase bound: a /design resume stays design-bound (no silent ju
     expect(none.enact).toEqual({ bin: "consort-drive", args: ["--feature", "F1-checkout"] });
   });
 
+  it("emits --only matching the NEXT ACTION's lane, not a stale run bound (build-bound run reaching a not-yet-designed story)", () => {
+    // The real bug: a `--only build` run (bound=build) reaches S3's "dispatch spec-author for design"
+    // (a design-lane action). The stale `--only build` would no-op ("build already complete"); the
+    // resume must say `--only design` so it actually designs the pulled story. (spec-author breakdown =
+    // design lane; a design-lane action under a build bound resumes design-bound.)
+    const BUILD_CTX: NextContext = { ...CTX, bound: "build" };
+    const designAction = { kind: "invoke-role", role: "spec-author", mode: "breakdown" } as WorkflowAction;
+    const resume = buildNextOptions(designAction, BUILD_CTX)[0];
+    expect(resume.enact).toEqual({ bin: "consort-drive", args: ["--feature", "F1-checkout", "--only", "design"] });
+    // A build-lane action under the same bound stays --only build (lane agrees with bound).
+    const buildAction = { kind: "invoke-role", role: "driver" } as WorkflowAction;
+    const buildResume = buildNextOptions(buildAction, BUILD_CTX)[0];
+    expect(buildResume.enact).toEqual({ bin: "consort-drive", args: ["--feature", "F1-checkout", "--only", "build"] });
+  });
+
   it("the spec-gate prompt is unambiguous + self-contained per bound (design = NO build; full = builds)", () => {
     const design = buildNextOptions({ kind: "approve-gate", story: "S1" } as WorkflowAction, DESIGN_CTX)[0];
     // Design-only: states it continues design + NO build starts (both halves, so the presenter adds nothing).
@@ -294,6 +309,29 @@ describe("buildNextSnapshot: reconciled state, blockers, truthful summary", () =
     expect(snap.options.map((o) => o.id)).toEqual(["resume", "hold"]);
   });
 
+  it("the 'Deploy the feature' option enacts the DEPLOY phase (--only deploy + --deploy-target), NOT the stale build bound", () => {
+    // REGRESSION (reported): a `--only build` run reaching feature-complete (every story built +
+    // accepted) emitted `consort-drive --feature F1 --only build` — which NO-OPS ("build already
+    // complete") instead of deploying. feature-complete's lane is "coarse", so the generic resumeCommand
+    // fell back to the run's stale bound. The option must carry the run into the DEPLOY phase and thread
+    // the run's real deploy target, so the coordinator enacts it verbatim (one source of truth) rather
+    // than hand-substituting the skill's form.
+    const BUILD_CTX: NextContext = { ...CTX, bound: "build", deployTarget: "local" };
+    const opts = buildNextOptions({ kind: "feature-complete" } as WorkflowAction, BUILD_CTX);
+    const deploy = opts.find((o) => o.id === "resume")!;
+    expect(deploy.title).toBe("Deploy the feature");
+    expect(deploy.enact).toEqual({
+      bin: "consort-drive",
+      args: ["--feature", "F1-checkout", "--only", "deploy", "--deploy-target", "local"],
+    });
+  });
+
+  it("the deploy option omits --deploy-target when the run target is unknown (CLI default = local)", () => {
+    const opts = buildNextOptions({ kind: "feature-complete" } as WorkflowAction, CTX); // no deployTarget in ctx
+    const deploy = opts.find((o) => o.id === "resume")!;
+    expect(deploy.enact).toEqual({ bin: "consort-drive", args: ["--feature", "F1-checkout", "--only", "deploy"] });
+  });
+
   it("surfaces open_gates for a gate stop", () => {
     const snap = buildNextSnapshot("feature", baseState(), CTX, fixed({ kind: "accept", story: "S3" }));
     expect(snap.state.open_gates).toEqual(["acceptance"]);
@@ -394,6 +432,20 @@ describe("buildNextSnapshot: reconciled state, blockers, truthful summary", () =
     expect(snap.state.blockers[0].resolver_hint).toMatch(/consort-resolve-escalation --id e1/);
     expect(snap.state.blockers[0].resolver_hint).toMatch(/do NOT hand-edit/i);
     expect(snap.summary).toMatch(/BLOCKED/);
+  });
+
+  it("a feature-conformance escalation names the repair path in its resolver_hint (the F5/PI1 discoverability fix)", () => {
+    const snap = buildNextSnapshot(
+      "feature",
+      baseState({ escalation: { id: "fc1", source: "feature-conformance", reason: "PI1-reconcile-atomic uncovered" } }),
+      CTX,
+    );
+    expect(snap.state.blockers).toHaveLength(1);
+    const hint = snap.state.blockers[0].resolver_hint ?? "";
+    expect(hint).toMatch(/consort-pipeline repair .*--gap uncovered-invariant/);
+    expect(hint).toMatch(/atomicity\/rollback|F2 T19/); // steers transactional invariants away from a migration round-trip
+    expect(hint).toMatch(/--only design.*no-ops|no-ops on the frozen/); // the dead-end the drive hit
+    expect(hint).toMatch(/escalation-triage\.md/);
   });
 
   it("stamps scope, version, and generated_at; feature id echoes", () => {

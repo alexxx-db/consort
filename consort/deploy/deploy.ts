@@ -15,14 +15,16 @@
 import { execSync, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { readTargets } from "@databricks-solutions/lakebase-scm-utils/lakebase";
 import { pollUntil } from "@databricks-solutions/lakebase-scm-utils/util";
 import { resolveConsortDir, findFeatureDir } from "../../consort/config/consort-paths.js";
 import { writeEscalation } from "../../consort/gates/escalation.js";
 import {
   parseFailedNodeIds,
+  verifyFailureDigest,
   classifyDeployVerifyFailure,
+  classifyDeployVerifyTestSmell,
   writeDeployVerifyAssessMarker,
   readDeployVerifyAssessMarker,
   clearDeployVerifyAssessMarker,
@@ -40,10 +42,24 @@ import {
 import { consortEnv } from "../../consort/config/consort-env.js";
 
 /** Read the Lakebase project id from the project's .env (LAKEBASE_PROJECT_ID). */
-function readProjectInstance(projectDir: string): string | undefined {
+export function readProjectInstance(projectDir: string): string | undefined {
+  // Primary: the app's .env (LAKEBASE_PROJECT_ID). FALLBACK: the authoritative SCM workflow state
+  // (.lakebase/workflow-state.json `project_id`) — the project id's real source of truth. Without the
+  // fallback, a project whose .env omits LAKEBASE_PROJECT_ID (older scaffold / hand-rehydrated) resolves
+  // NO instance, so the ephemeral verify SILENTLY degrades to an in-place run on the shared branch and
+  // rows accumulate across cycles. Reading the SCM state closes that one-source-of-truth gap.
   try {
     const m = readFileSync(join(projectDir, ".env"), "utf8").match(/^\s*LAKEBASE_PROJECT_ID\s*=\s*(.+?)\s*$/m);
-    return m ? m[1].replace(/^["']|["']$/g, "").trim() : undefined;
+    const fromEnv = m ? m[1].replace(/^["']|["']$/g, "").trim() : "";
+    if (fromEnv) return fromEnv;
+  } catch {
+    /* fall through to the SCM workflow state */
+  }
+  try {
+    const ws = JSON.parse(readFileSync(join(projectDir, ".lakebase", "workflow-state.json"), "utf8")) as {
+      project_id?: string;
+    };
+    return ws.project_id?.trim() || undefined;
   } catch {
     return undefined;
   }
@@ -110,9 +126,20 @@ async function runVerifyMaybeEphemeral(
   now: () => Date,
   ops?: EphemeralVerifyOps,
 ): Promise<VerifyRun> {
-  const instance =
-    lakebaseBranch && consortEnv("EPHEMERAL_VERIFY") !== "0" ? readProjectInstance(projectDir) : undefined;
+  const optedOut = consortEnv("EPHEMERAL_VERIFY") === "0";
+  const instance = lakebaseBranch && !optedOut ? readProjectInstance(projectDir) : undefined;
   if (!instance || !lakebaseBranch) {
+    // Make the degradation LOUD: a verify bound to a branch but with no resolvable instance (and not
+    // explicitly opted out) runs IN-PLACE on the shared branch — cross-run state bleeds and rows
+    // accumulate, which silently masks test-owns-state bugs that then only surface in CI. Never silent.
+    if (lakebaseBranch && !optedOut && !instance) {
+      process.stderr.write(
+        `consort: ephemeral verify could NOT resolve a Lakebase instance for ${projectDir} ` +
+          `(no LAKEBASE_PROJECT_ID in .env, no project_id in .lakebase/workflow-state.json) — running IN-PLACE ` +
+          `on the shared branch "${lakebaseBranch}". Isolation is OFF (rows accumulate; CI may diverge). ` +
+          `Set LAKEBASE_PROJECT_ID, or LAKEBASE_CONSORT_EPHEMERAL_VERIFY=0 to silence this.\n`,
+      );
+    }
     return normalizeVerifyRun(runVerify(cmd, projectDir, env));
   }
   // Unique per attempt: a time prefix (debuggable) plus a random suffix, so a
@@ -572,6 +599,49 @@ function verifyTimeoutMs(): number {
   return Math.max(1, Number(process.env.LAKEBASE_VERIFY_TIMEOUT_MS) || 900_000);
 }
 
+/** True when a migrate FAILED because the branch DB is stamped at a revision that exists in NO migration
+ *  file — an ORPHAN alembic stamp (alembic: "Can't locate revision identified by '<rev>'"). The typical
+ *  cause: a story reopened after its migration was applied to the shared branch DB, so the file is gone
+ *  but the stamp remains (consort-reopen-story's dbResyncNeeded). alembic cannot upgrade from an off-tree
+ *  revision, so a forward `upgrade head` is unrecoverable without first resetting the branch schema. */
+export function isOffTreeStampFailure(output: string | undefined): boolean {
+  return !!output && /can'?t locate revision|no such revision|revision .* is not present/i.test(output);
+}
+
+/** The command that RESETS a branch's app schema to a clean base AND REBUILDS it to the code head — the
+ *  recovery for an orphan stamp (isOffTreeStampFailure). Drop + recreate `public` (taking the off-tree
+ *  alembic_version stamp + any orphan DDL with it), THEN `alembic upgrade head` so the branch is left AT
+ *  HEAD, not empty. Python/alembic stacks only (the orphan-stamp failure is alembic-specific); undefined
+ *  otherwise, so a non-python deploy never runs it. Branch DBs here are disposable COW test substrate
+ *  (feature/experiment children off staging), so a schema reset is safe — it mirrors the harness's own
+ *  staging rebuild.
+ *
+ *  REBUILDING to head (not just dropping) is load-bearing: the reset targets the PARENT branch
+ *  (LAKEBASE_BRANCH_ID), but each verify PASS runs against its own ephemeral COW CHILD forked off that
+ *  parent. A drop-only reset leaves the parent EMPTY; the pass that hit the orphan rebuilds its own child,
+ *  but a SIBLING pass (e.g. the client/e2e pass, forked separately) then forks off the empty parent and its
+ *  seed writes fail (POST → 500: relation absent / wrong schema). Leaving the parent AT HEAD means every
+ *  child — this pass's retry AND every sibling pass's fork — inherits a correct schema regardless of timing.
+ *
+ *  Connects through the APP'S OWN engine (`app.database.make_engine`, poolclass=NullPool) — the SAME door
+ *  alembic's env.py uses — so it works in BOTH connection modes with no reimplementation: an explicit
+ *  DATABASE_URL (CI / ephemeral-verify DSN) is used verbatim, and the default scaffold's runtime
+ *  token-minting (no DATABASE_URL in .env) mints a fresh Lakebase token per connect via do_connect. A raw
+ *  `os.environ['DATABASE_URL']` would KeyError in the (preferred) runtime-mint setup. `alembic upgrade head`
+ *  runs via alembic's command API against the project's alembic.ini (same env.py → same engine). Isolated
+ *  python (-I) drops cwd from sys.path, so prepend the project root for the `app` import (as env.py does). */
+export function buildBranchSchemaResetCommand(projectDir: string): string | undefined {
+  const isPython = existsSync(join(projectDir, "pyproject.toml")) || existsSync(join(projectDir, "requirements.txt"));
+  if (!isPython) return undefined;
+  const py =
+    "import os, sys; sys.path.insert(0, os.getcwd()); " +
+    "from app.database import make_engine; from sqlalchemy import pool; " +
+    "e=make_engine(poolclass=pool.NullPool); c=e.connect(); " +
+    "c.exec_driver_sql('DROP SCHEMA public CASCADE'); c.exec_driver_sql('CREATE SCHEMA public'); c.commit(); c.close(); " +
+    "from alembic.config import Config; from alembic import command; command.upgrade(Config('alembic.ini'), 'head')";
+  return `uv run --extra dev python -I -c ${JSON.stringify(py)}`;
+}
+
 export function defaultRunVerify(cmd: string, cwd: string, env?: NodeJS.ProcessEnv): VerifyRun {
   const timeout = verifyTimeoutMs();
   try {
@@ -582,12 +652,45 @@ export function defaultRunVerify(cmd: string, cwd: string, env?: NodeJS.ProcessE
     // A timeout kill (killed/signal SIGTERM, or ETIMEDOUT) is a FAILED verify with a clear reason – not a
     // silent hang. Surface it distinctly so a wedged pass is obvious in the log.
     const timedOut = e.killed === true || e.signal === "SIGTERM" || e.code === "ETIMEDOUT";
-    const output = `${e.stdout?.toString() ?? ""}${e.stderr?.toString() ?? ""}`.trimEnd()
+    // ORDER MATTERS: the downstream consumer keeps only the TAIL of this output (failureOutput =
+    // slice(-4000)). Test runners (vitest/pytest/mvn/dotnet) write the FAILING-test details + result
+    // summary to STDOUT, while incidental per-render warnings flood STDERR (e.g. a client suite emits
+    // ~2 React-Router future-flag warnings per test → hundreds of stderr lines). With stdout FIRST the
+    // tail was pure stderr noise and the FAIL summary was dropped, leaving the Navigator unable to name
+    // the failing assertion → it loops "can't reproduce" → HIL on an undiagnosable verify. Put the
+    // diagnostic STDOUT LAST so the retained tail carries the FAIL summary, not the warning flood.
+    const output = `${e.stderr?.toString() ?? ""}${e.stdout?.toString() ?? ""}`.trimEnd()
       + (timedOut ? `\n[deploy] VERIFY TIMED OUT after ${timeout}ms (SIGTERM) – failing this pass rather than hanging.` : "");
     const tail = output.split("\n").slice(-30).join("\n");
     process.stderr.write(`\n[deploy] feature-verify ${timedOut ? "TIMED OUT" : "failed"}; last output:\n${tail}\n`);
     return { passed: false, output };
   }
+}
+
+/** Heal an ORPHAN (off-tree) alembic stamp on the branch the project's `.env` points at (the claimed
+ *  FEATURE branch at a drive's Step-0 checkout) ONCE, up front — the SOURCE-level counterpart to the
+ *  per-pass verify resync (#15). The orphan is BORN on the feature-branch DB: a reopened migration-bearing
+ *  story discards its migration file while the feature-branch Lakebase DB stays stamped at it
+ *  (consort-reopen-story's dbResyncNeeded). Left unhealed there it propagates to EVERY downstream path —
+ *  each experiment cut inherits it, the per-cycle verify hits it (the #15 resync only heals THAT pass's
+ *  child), and the post-merge `alembic current` gate fails — so the halt keeps resurfacing. Healing it ONCE
+ *  at the source (drop + recreate + `alembic upgrade head` the feature branch) means no downstream path ever
+ *  sees it. Probes `alembic current` first (cheap, read-only) and resets ONLY when it fails with the
+ *  off-tree signature — a healthy branch is never touched. Python/alembic stacks only
+ *  (buildBranchSchemaResetCommand undefined otherwise → no-op). Branch DBs are disposable COW substrate, so
+ *  the reset is safe. Returns what it observed/did (for logging + tests); `runVerify` is injected so the
+ *  probe+reset are testable without a live DB. */
+export function resyncOffTreeStampIfPresent(
+  projectDir: string,
+  runVerify: (cmd: string, cwd: string, env?: NodeJS.ProcessEnv) => VerifyRun,
+  env?: NodeJS.ProcessEnv,
+): { probedOffTree: boolean; reset: boolean } {
+  const resetCmd = buildBranchSchemaResetCommand(projectDir);
+  if (!resetCmd) return { probedOffTree: false, reset: false }; // non-python → nothing to heal
+  const probe = runVerify("uv run alembic current", projectDir, env);
+  if (probe.passed || !isOffTreeStampFailure(probe.output)) return { probedOffTree: false, reset: false };
+  const res = runVerify(resetCmd, projectDir, env);
+  return { probedOffTree: true, reset: res.passed };
 }
 
 /** Write the deploy-evidence.json. Feature scope: features/<F>/. Story scope
@@ -631,16 +734,67 @@ function defaultStart(cmd: string, cwd: string, env?: NodeJS.ProcessEnv): number
 export async function resolveServeBaseUrl(
   baseUrl: string,
   probe: (url: string) => Promise<boolean>,
+  startPortOverride?: number,
 ): Promise<{ baseUrl: string; port: number }> {
   const u = new URL(baseUrl);
-  const startPort = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+  const startPort = startPortOverride ?? (Number(u.port) || (u.protocol === "https:" ? 443 : 80));
   for (let p = startPort, tries = 0; tries < 20; p++, tries++) {
     u.port = String(p);
     if (!(await probe(`${u.origin}/`))) return { baseUrl: u.origin, port: p };
   }
-  // Every probed port answered — fall back to the configured one (the caller then behaves
+  // Every probed port answered — fall back to the start port (the caller then behaves
   // exactly as before: it will contend, but we never silently pick an unusable port).
-  return { baseUrl: new URL(baseUrl).origin, port: startPort };
+  u.port = String(startPort);
+  return { baseUrl: u.origin, port: startPort };
+}
+
+/** The TCP port of a base URL, defaulting by scheme when the URL omits one. */
+export function portOfUrl(b: string): number {
+  const u = new URL(b);
+  return Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+}
+
+/** FNV-1a 32-bit string hash — stable and dependency-free, used only to derive a
+ *  deterministic per-project serve port (NOT security-sensitive). */
+function fnv1a(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** The identity a project's app echoes on /health (and the key the per-project port is
+ *  derived from): the Lakebase instance when resolvable, else the project dir name. Stable
+ *  across runs, distinct across projects — the two things the collision fix needs. */
+export function projectServeId(projectDir: string): string {
+  return readProjectInstance(projectDir) || basename(projectDir);
+}
+
+/** The port THIS project prefers to serve on. An explicit (non-8000) base_url port is honored
+ *  verbatim — explicit config stays the one door. The shared default :8000 is mapped to a
+ *  STABLE per-project port in 8000–8499 (FNV-1a of the project identity), so two projects
+ *  running at once never contend for :8000 — the TOCTOU race that let one project's e2e proxy
+ *  silently hit the other's backend. resolveServeBaseUrl still probes upward from here, so a
+ *  residual collision relocates exactly as before. Deterministic: the same project always
+ *  resolves the same port across runs/reconnects. */
+export function preferredServePort(projectDir: string, configuredPort: number): number {
+  if (configuredPort !== 8000) return configuredPort;
+  return 8000 + (fnv1a(projectServeId(projectDir)) % 500);
+}
+
+/** Fetch /health and return the app's echoed `serve_id`, or undefined when absent/unparseable.
+ *  Lets the deploy + the client e2e confirm the backend answering a port is OURS, not a foreign
+ *  process squatting the same port. Best-effort: any error ⇒ undefined (cannot verify). */
+export async function probeServeId(url: string): Promise<string | undefined> {
+  try {
+    const r = await fetch(url, { method: "GET" });
+    const body = (await r.json()) as { serve_id?: unknown };
+    return typeof body.serve_id === "string" ? body.serve_id : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface DeployArgs {
@@ -673,6 +827,8 @@ export interface DeployArgs {
   reachable?: (url: string) => Promise<boolean>;
   /** Inject for tests: strict serving probe (non-5xx = ok; the gate-deploy readiness teeth). */
   servingOk?: (url: string) => Promise<boolean>;
+  /** Inject for tests: read the backend's /health serve_id (foreign-port identity guard). */
+  serveId?: (url: string) => Promise<string | undefined>;
   /** Inject for tests: run the feature-verify command; true = passed (exit 0). */
   runVerify?: (cmd: string, cwd: string, env?: NodeJS.ProcessEnv) => boolean | { passed: boolean; output?: string };
   /** Stop the running local app (default stopLocal). Injectable for hermetic tests. */
@@ -731,12 +887,20 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
   // The base_url/port we will serve on: the configured one, unless a FOREIGN listener holds it
   // (relocated to a free port by the guard below, so a busy :8000 moves the deploy instead of
   // blocking it). Mutable because the guard may relocate it.
-  const portOf = (b: string): number => {
-    const u = new URL(b);
-    return Number(u.port) || (u.protocol === "https:" ? 443 : 80);
-  };
-  let serveBaseUrl = cfg.baseUrl;
-  let servePort = portOf(cfg.baseUrl);
+  // Start from this project's PREFERRED port, not the raw configured one: a shared :8000
+  // default is mapped to a stable per-project port so two concurrent projects never contend
+  // for the same socket (see preferredServePort). The foreign-port guard below still probes
+  // upward from here for any residual collision.
+  const preferredPort = preferredServePort(args.projectDir, portOfUrl(cfg.baseUrl));
+  const preferredBase = ((): string => {
+    const u = new URL(cfg.baseUrl);
+    u.port = String(preferredPort);
+    return u.origin;
+  })();
+  const serveId = projectServeId(args.projectDir);
+  const serveIdProbe = args.serveId ?? probeServeId;
+  let serveBaseUrl = preferredBase;
+  let servePort = preferredPort;
   let url = serveBaseUrl + cfg.healthPath;
 
   // Foreign-port guard (gate deploys): if something is ALREADY serving the port
@@ -766,7 +930,7 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
       // Still held by a FOREIGN process after stopping our own. Do NOT halt the deploy:
       // relocate to a free port (run-dev.sh / CI's move-off-a-busy-port, never kill). Only
       // refuse when NO free port exists in the probe window — genuinely nowhere to serve.
-      const bumped = await resolveServeBaseUrl(cfg.baseUrl, reachable);
+      const bumped = await resolveServeBaseUrl(cfg.baseUrl, reachable, preferredPort);
       if (bumped.baseUrl === serveBaseUrl) {
         const reason = `target port ${url} is held by a foreign process and no free port was found nearby; stop it (consort-deploy --target ${args.targetName} --stop) or free a port.`;
         const verify: VerifyResult = { passed: false, summary: reason };
@@ -801,6 +965,14 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
     }
   }
 
+  // The branch the run + the pre-serve migrate bind to. For the migrate to resolve a Lakebase DSN,
+  // `flyway-migrate.sh` needs BOTH LAKEBASE_PROJECT_ID and LAKEBASE_BRANCH_ID (its `lk` resolver mints
+  // a fresh, correctly-scoped credential from the pair). The drive's process.env carries neither
+  // reliably across features, so binding only LAKEBASE_BRANCH_ID left PROJECT_ID unset → the resolver
+  // no-op'd → DATABASE_URL stayed unset → alembic/SQLAlchemy fell back to its localhost:5432 default
+  // and the migrate died "connection refused" on a branch that was in fact healthy. Resolve the
+  // instance from the project here and bind it too, so the pre-serve migrate always mints its DSN.
+  const migrateInstance = args.lakebaseBranch ? readProjectInstance(args.projectDir) : undefined;
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     // Serve + verify on ONE port (bumped off a foreign :8000 above). The run command binds
@@ -810,9 +982,13 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
     BASE_URL: serveBaseUrl,
     PORT: String(servePort),
     E2E_BACKEND_PORT: String(servePort),
+    // Echoed on /health so the readiness poll (and the client e2e) can confirm the backend
+    // answering this port is OURS, not a foreign process that grabbed the same port.
+    CONSORT_SERVE_ID: serveId,
     // Per-story deploy: bind the run command to the experiment branch's Lakebase DB so the PO
     // reviews the story on its own branch. Unset = the ambient env (the per-sprint deploy).
     ...(args.lakebaseBranch ? { LAKEBASE_BRANCH_ID: args.lakebaseBranch } : {}),
+    ...(migrateInstance ? { LAKEBASE_PROJECT_ID: migrateInstance } : {}),
   };
 
   // Migrate the DEPLOYED branch to head BEFORE serving it. Honest-GREEN verify
@@ -826,7 +1002,25 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
   // "reachable". Only for a gate deploy bound to a branch with a migrate command.
   if (args.rejectForeignPort && args.lakebaseBranch && cfg.migrate) {
     const runVerify = args.runVerify ?? defaultRunVerify;
-    const mig = normalizeVerifyRun(runVerify(cfg.migrate, args.projectDir, env));
+    let mig = normalizeVerifyRun(runVerify(cfg.migrate, args.projectDir, env));
+    // AUTO-RESYNC an ORPHAN alembic stamp (consort-reopen-story's dbResyncNeeded, now self-healed): the
+    // branch DB is stamped at an off-tree revision (a reopened story's migration was applied then its file
+    // reverted), so `alembic upgrade head` cannot proceed. Reset the branch's app schema to base + re-run
+    // the forward migrate ONCE — the branch is a disposable COW test substrate, so the drop is safe, and a
+    // repeat failure still refuses to serve (below). This also heals the client Vitest globalSetup, which
+    // migrates the SAME branch DB. One-shot (a reset still-failing migrate is a real defect, not a stamp).
+    if (!mig.passed && isOffTreeStampFailure(mig.output)) {
+      const reset = buildBranchSchemaResetCommand(args.projectDir);
+      if (reset) {
+        process.stderr.write(
+          `[deploy] ORPHAN alembic stamp on branch ${args.lakebaseBranch} (off-tree revision); resetting the ` +
+            `branch schema to base + re-running the forward migrate (consort-reopen-story leaves this when a ` +
+            `migration-bearing story is reverted).\n`,
+        );
+        runVerify(reset, args.projectDir, env);
+        mig = normalizeVerifyRun(runVerify(cfg.migrate, args.projectDir, env));
+      }
+    }
     if (!mig.passed) {
       const reason = `pre-serve migrate FAILED against branch ${args.lakebaseBranch} (\`${cfg.migrate}\`); refusing to serve an unmigrated app. ${mig.output.split("\n").slice(-8).join(" ").slice(-600)}`;
       const verify: VerifyResult = { passed: false, summary: reason };
@@ -880,6 +1074,44 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
     now: args.now,
   });
   const reachableNow = poll.outcome === "done";
+
+  // Fail-loud foreign-backend guard: if the app on this port answers /health with a serve_id
+  // that is NOT ours, a DIFFERENT project squats the port (two projects both defaulting to
+  // :8000). Verifying against it would record another project's behaviour as our evidence —
+  // the exact silent bleed that gave one project's e2e the other's responses. Refuse, do not
+  // certify. A MISSING serve_id (older scaffold) is "cannot verify" ⇒ proceed with a warning,
+  // never hard-fail. Only applies once reachable (nothing to check otherwise).
+  if (reachableNow) {
+    const seenServeId = await serveIdProbe(url);
+    if (seenServeId !== undefined && seenServeId !== serveId) {
+      stop(args.projectDir, args.targetName);
+      const reason = `the app answering ${url} is a FOREIGN backend (serve_id "${seenServeId}", expected "${serveId}") — another project is holding this port; refusing to verify against it. Relocate this project's deploy-targets.yaml local base_url to a free port or stop the other server.`;
+      const verify: VerifyResult = { passed: false, summary: reason };
+      let evidencePath: string | undefined;
+      if (args.featureId) {
+        const consortDir = args.consortDir ?? resolveConsortDir(args.projectDir);
+        const at = (args.now ?? (() => new Date()))().toISOString();
+        evidencePath = writeDeployEvidence(consortDir, {
+          schema_version: DEPLOY_EVIDENCE_SCHEMA_VERSION,
+          feature_id: args.featureId,
+          ...(args.storyId ? { story_id: args.storyId } : {}),
+          target: args.targetName,
+          url,
+          reachable: false,
+          verify,
+          ...(args.lakebaseBranch ? { lakebase_branch: args.lakebaseBranch } : {}),
+          deployed_at: at,
+        });
+        writeEscalation(consortDir, {
+          source: "deploy-verify",
+          reason: `deploy of ${args.featureId}${args.storyId ? `/${args.storyId}` : ""} blocked: ${reason}`,
+          feature_id: args.featureId,
+          ...(args.storyId ? { story_id: args.storyId } : {}),
+        });
+      }
+      return { ok: false, reason, verify, evidencePath };
+    }
+  }
 
   // Feature-verify against the RUNNING app (the deploy gate's teeth): only
   // meaningful once reachable. No verify command configured -> passed:false,
@@ -971,6 +1203,7 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
       // keeps the terminal deploy-verify HIL, byte-identical to before.
       let contamination = false;
       let superseded = false;
+      let testSmell = false;
       // The self-heal fires whenever we can fork a clean child to isolate on: a
       // bound lakebaseBranch + a feature context. This covers BOTH the per-story
       // deploy (branch = the story's experiment branch, storyId set) AND the
@@ -1041,17 +1274,56 @@ export async function deployToTarget(args: DeployArgs): Promise<DeployResult> {
                 superseded = true;
               }
             }
+            // THIRD self-heal signal — a DRIVER-FIXABLE TEST-AUTHORING SMELL. A genuine
+            // (fails-in-isolation) failure that is NOT supersession can still be a correct
+            // app blocked by a deterministic test-authoring defect the Driver can narrow in
+            // place (e.g. an over-broad migration-creator finder asserting `len == 1`, the
+            // F2/S3 ix_* class). When a failing node-id's test file carries a non-AUTHOR_LAYER
+            // `checkTestSmells` finding, suppress the terminal HIL into the SAME one-shot
+            // assess -> refactor marker (kind "test-smell") the Navigator adjudicates and the
+            // Driver repairs. AUTHOR_LAYER smells (need re-authoring, not a surgical edit) are
+            // excluded by the classifier and stay on the terminal-HIL path. One-shot: only on
+            // first detection (no prior assessed marker), so a spent attempt escalates.
+            if (!superseded) {
+              const prior = readDeployVerifyAssessMarker(consortDir, args.featureId, args.storyId);
+              if (!prior?.assessed) {
+                const smellFixes = classifyDeployVerifyTestSmell(failing, args.projectDir, DEFAULT_MIGRATION_DIRS);
+                if (smellFixes.length > 0) {
+                  writeDeployVerifyAssessMarker(consortDir, args.featureId, args.storyId, failing, {
+                    kind: "test-smell",
+                    smellFixes,
+                    failureOutput: verifyOutput,
+                  });
+                  testSmell = true;
+                }
+              }
+            }
           }
         }
       }
-      if (!contamination && !superseded) {
+      if (!contamination && !superseded && !testSmell) {
+        // Carry FORENSICS into the terminal escalation — the case that needs a HUMAN. A CLIENT (vitest)
+        // or Playwright failure yields no pytest-shaped node-id, so the self-heal block above was skipped
+        // (failing.length===0) AND the record used to name no test; the kit's own blind output-tail then
+        // scrolled the failure out behind later passing-file output, leaving the failing test's identity
+        // UNRECOVERABLE at the HIL. verifyFailureDigest scans the WHOLE output for every runner's failure
+        // markers, so the escalation names WHICH test(s) failed (+ a bounded tail as backstop). NOTE: the
+        // vitest/Playwright self-heal classification itself is a separate, larger gap (parseFailedNodeIds
+        // + an isolation re-run are pytest-only) — observability first, so the next occurrence is diagnosable.
+        const digest = reachableNow ? verifyFailureDigest(verifyOutput) : [];
+        const tail = verifyOutput.length > 3000 ? verifyOutput.slice(-3000) : verifyOutput;
+        const captured =
+          reachableNow && verifyOutput
+            ? `failing tests (digest):\n${digest.length > 0 ? digest.join("\n") : "(no runner failure markers parsed — see output tail below)"}\n\n--- verify output (tail) ---\n${tail}`
+            : undefined;
         writeEscalation(consortDir, {
           source: "deploy-verify",
           reason: `deploy of ${args.featureId}${args.storyId ? `/${args.storyId}` : ""} did not prove working software: ${
             reachableNow ? verify.summary ?? "verify failed" : `app not reachable at ${url}`
-          }`,
+          }${reachableNow && digest.length > 0 ? ` [failing: ${digest.slice(0, 3).join(" | ")}${digest.length > 3 ? ` | +${digest.length - 3} more` : ""}]` : ""}`,
           feature_id: args.featureId,
           ...(args.storyId ? { story_id: args.storyId } : {}),
+          ...(captured ? { captured_output: captured } : {}),
         });
       }
     } else if (args.featureId) {
@@ -1108,6 +1380,8 @@ export interface CycleVerifyArgs {
   storyHasClientTests?: boolean;
   startProcess?: (cmd: string, cwd: string, env?: NodeJS.ProcessEnv) => number;
   reachable?: (url: string) => Promise<boolean>;
+  /** Inject for tests: read the backend's /health serve_id (foreign-port identity guard). */
+  serveId?: (url: string) => Promise<string | undefined>;
   runVerify?: (cmd: string, cwd: string, env?: NodeJS.ProcessEnv) => boolean | { passed: boolean; output?: string };
   /** Stop the running local app (default stopLocal). Injectable for hermetic tests. */
   stop?: (projectDir: string, targetName: string) => void;
@@ -1236,9 +1510,26 @@ export async function ensureDeployedAndVerify(args: CycleVerifyArgs): Promise<Cy
     // instead of halting it — the run-dev.sh / CI (E2E_BACKEND_PORT) rule, move-not-kill. One
     // port flows to the served app (PORT/E2E_BACKEND_PORT), the health poll, and the verify's
     // Playwright — the E2E AND the UX-adherence check both read BASE_URL.
-    const { baseUrl: serveUrl, port: servePort } = await resolveServeBaseUrl(cfg.baseUrl, reachable);
+    // Start from this project's PREFERRED port (a shared :8000 maps to a stable per-project
+    // port), so two concurrent projects never contend; resolveServeBaseUrl still probes upward
+    // from there for any residual collision.
+    const serveId = projectServeId(args.projectDir);
+    const serveIdProbe = args.serveId ?? probeServeId;
+    const { baseUrl: serveUrl, port: servePort } = await resolveServeBaseUrl(
+      cfg.baseUrl,
+      reachable,
+      preferredServePort(args.projectDir, portOfUrl(cfg.baseUrl)),
+    );
     const url = serveUrl + cfg.healthPath;
-    env = { ...baseEnv, BASE_URL: serveUrl, PORT: String(servePort), E2E_BACKEND_PORT: String(servePort) };
+    // CONSORT_SERVE_ID is echoed on /health so the identity check below (and the client e2e)
+    // can confirm the backend is OURS, not a foreign process on the same port.
+    env = {
+      ...baseEnv,
+      BASE_URL: serveUrl,
+      PORT: String(servePort),
+      E2E_BACKEND_PORT: String(servePort),
+      CONSORT_SERVE_ID: serveId,
+    };
     const pid = start(cfg.run, args.projectDir, env);
     const pf = pidFile(args.projectDir, targetName);
     mkdirSync(dirname(pf), { recursive: true });
@@ -1261,6 +1552,18 @@ export async function ensureDeployedAndVerify(args: CycleVerifyArgs): Promise<Cy
         summary: `app not reachable at ${url} after ${cfg.readyTimeoutSeconds}s; cannot run GREEN verify`,
       };
     }
+    // Fail-loud foreign-backend guard: a serve_id that is not ours means a DIFFERENT project
+    // holds this port — running the verify would test (and proxy the client e2e into) another
+    // project's backend. Refuse. A missing serve_id (older scaffold) ⇒ cannot verify, proceed.
+    const seenServeId = await serveIdProbe(url);
+    if (seenServeId !== undefined && seenServeId !== serveId) {
+      stop(args.projectDir, targetName);
+      return {
+        passed: false,
+        reachable: false,
+        summary: `GREEN verify aborted: the app at ${url} is a FOREIGN backend (serve_id "${seenServeId}", expected "${serveId}") — another project holds this port. Relocate this project's deploy-targets.yaml local base_url to a free port or stop the other server.`,
+      };
+    }
     serverReachable = true;
   }
   let passed: boolean;
@@ -1281,7 +1584,7 @@ export async function ensureDeployedAndVerify(args: CycleVerifyArgs): Promise<Cy
   try {
     if (isPython) {
       const tMain = nowFn();
-      const mainRun = await runVerifyMaybeEphemeral(
+      let mainRun = await runVerifyMaybeEphemeral(
         runVerify,
         cfg.verify,
         args.projectDir,
@@ -1291,6 +1594,31 @@ export async function ensureDeployedAndVerify(args: CycleVerifyArgs): Promise<Cy
         args.verifyBranchOps,
       );
       mainMs = elapsed(tMain);
+      // AUTO-RESYNC an ORPHAN alembic stamp in the per-cycle verify (mirrors the deploy pre-serve migrate,
+      // #15): the branch this verify migrates is stamped at an off-tree revision (a reopened story's
+      // reverted migration — consort-reopen-story's dbResyncNeeded), so run-tests.sh's `alembic upgrade
+      // head` cannot proceed. Reset the branch schema to base + re-run the verify ONCE; the next ephemeral
+      // fork is cut from the clean base, so the migrate rebuilds to head. Bounded (one reset+retry) — a
+      // repeat failure stands as a real defect. Branch DBs are disposable COW test substrate, so the drop is safe.
+      if (!mainRun.passed && isOffTreeStampFailure(mainRun.output)) {
+        const reset = buildBranchSchemaResetCommand(args.projectDir);
+        if (reset) {
+          process.stderr.write(
+            `[verify] ORPHAN alembic stamp on branch ${args.lakebaseBranch ?? "(app DB)"} (off-tree revision); ` +
+              `resetting the branch schema to base + re-running the verify (consort-reopen-story leaves this when a migration-bearing story is reverted).\n`,
+          );
+          runVerify(reset, args.projectDir, env);
+          mainRun = await runVerifyMaybeEphemeral(
+            runVerify,
+            cfg.verify,
+            args.projectDir,
+            { ...env, SFTDD_PYTEST_MARKER: "not migration" },
+            args.lakebaseBranch,
+            nowFn,
+            args.verifyBranchOps,
+          );
+        }
+      }
       const mainPassed = mainRun.passed;
       if (!mainPassed) failOut = mainRun.output;
       // TIERED VERIFY: run the slow isolated-branch `migration` pass only when the main suite is green

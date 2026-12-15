@@ -143,6 +143,19 @@ describe("fan-out-plan — validateTestlistItems (the sub-agent self-check)", ()
     expect(validateTestlistItems([bhv], ACS, { acLayers: layers })).toEqual([]);
   });
 
+  it("flags a COMPONENT client test on an E2E AC that is NOT exempt (must be a real e2e spec)", () => {
+    const layers = { "AC1-file-stock-record": "E2E" };
+    const comp = item({ id: "T43", kind: "client", scenario_file: "client/tests/components/StockTable.test.tsx", description: "renders the stock-empty-state when given an empty list as props" });
+    expect(validateTestlistItems([comp], ACS, { acLayers: layers }).join(" ")).toMatch(/client test must be a real Playwright e2e spec/);
+  });
+
+  it("does NOT flag that component client test when the E2E AC is e2e-exempt (empty-state render)", () => {
+    const layers = { "AC1-file-stock-record": "E2E" };
+    const acE2eExempt = { "AC1-file-stock-record": true };
+    const comp = item({ id: "T43", kind: "client", scenario_file: "client/tests/components/StockTable.test.tsx", description: "renders the stock-empty-state when given an empty list as props" });
+    expect(validateTestlistItems([comp], ACS, { acLayers: layers, acE2eExempt })).toEqual([]);
+  });
+
   it("flags a non-array", () => {
     expect(validateTestlistItems({ items: [] }, ACS)).toEqual(["output is not a JSON array of test-list items"]);
   });
@@ -205,6 +218,17 @@ describe("fan-out-plan — prompt builders", () => {
     expect(p).toContain("SCOPE: author items ONLY for these AC id(s): AC2-retrieve-stock-record");
     // a non-scoped build carries no SCOPE line
     expect(buildKindAnalystPrompt(TEST_ANALYST_CATALOGUE.behavior!, loc, ACS)).not.toContain("SCOPE: author items ONLY");
+  });
+
+  it("a reopen REVISION BRIEF is PREPENDED to the analyst prompt, binding over the recipe (F2)", () => {
+    const brief = "Author AC3 as component tests only; drop the empty-state e2e.";
+    const p = buildKindAnalystPrompt(TEST_ANALYST_CATALOGUE.behavior!, loc, ACS, undefined, brief);
+    expect(p).toContain("HUMAN REVISION CONSTRAINT");
+    expect(p).toContain(brief);
+    expect(p.indexOf("HUMAN REVISION CONSTRAINT")).toBeLessThan(p.indexOf(TEST_ANALYST_CATALOGUE.behavior!.focusPrompt.slice(0, 40))); // prepended, before the recipe
+    // no brief → no constraint preamble
+    expect(buildKindAnalystPrompt(TEST_ANALYST_CATALOGUE.behavior!, loc, ACS)).not.toContain("HUMAN REVISION CONSTRAINT");
+    expect(buildKindAnalystPrompt(TEST_ANALYST_CATALOGUE.behavior!, loc, ACS, undefined, "   ")).not.toContain("HUMAN REVISION CONSTRAINT");
   });
 
   it("the kind-analyst prompt carries the logging directive (consort-log) so the fan-out is observable", () => {

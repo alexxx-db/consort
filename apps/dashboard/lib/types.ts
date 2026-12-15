@@ -293,6 +293,10 @@ export interface AgentLogEvent {
 // against the log, which is append-only and cannot lie about the past.
 export interface NextJson {
   feature?: string;
+  // Authoritative "the drive has parked for a human" flag, written by the orchestrator alongside the
+  // frontier gate. When true the run is at rest waiting on a decision even if a (possibly stale) pid
+  // still probes alive — the dashboard trusts this over the liveness heuristic.
+  awaiting_human?: boolean;
   state?: {
     derived_phase?: string | null;
     stories?: Record<string, string>;
@@ -334,6 +338,10 @@ export interface SnapshotInputs {
   handbacks: { role: Role; story: string | null }[];
   // Age of the most recent Claude session transcript write, in ms. Infinity when unknown.
   sessionAgeMs: number;
+  // Whether `.consort/drive.pid` names a LIVE process — the authoritative "the drive is running"
+  // signal (STOP = drive-pid-gone). A live drive is RUNNING; a gone drive is at rest (WAITING at an
+  // unapproved frontier gate, PARKED at an approved one). false in replay (no live drive).
+  driveAlive: boolean;
   pendingPermission: PendingPermission | null;
   generatedAt: string;
   /**
@@ -351,17 +359,34 @@ export interface SnapshotInputs {
 }
 
 // Where the run is RIGHT NOW — a single, mutually-exclusive locus. `step`: a role turn is running.
-// `gate`: parked at a human gate awaiting a decision. `idle`: nothing active (complete / not
-// started, or between). Every surface listens to this instead of re-deriving. (Blockers like a
-// failed verify are auto-heal agent issues, not a run locus, so they don't appear here — they drive
-// the agent-bubble "issue" state, not the run's focus.)
+// `gate`: the run's frontier is a human gate — `status` says whether it is still awaiting a decision
+// (`"surfaced"`) or already approved (`"approved"`, e.g. a completed design whose spec gates are all
+// approved: the locus is the gate, shown done, NOT the last role turn that ran before it). `idle`:
+// nothing active (not started / between). Every surface listens to this instead of re-deriving.
+// (Blockers like a failed verify are auto-heal agent issues, not a run locus, so they don't appear
+// here — they drive the agent-bubble "issue" state, not the run's focus.)
 export type Focus =
   | { kind: "step"; lane: string; step: string }
-  | { kind: "gate"; gate: string }
+  | { kind: "gate"; gate: string; status: "surfaced" | "approved" }
   // `step` = the SPECIFIC raise-to-HIL terminal the run is parked on (e.g. "b-hil", "dp-hil"), so
   // only that one lane's escalation box flashes red — not every lane's. null when undeterminable.
   | { kind: "escalation"; step: string | null }
   | { kind: "idle" };
+
+// The ONE authoritative "where is the run right now", derived once in the fold from DRIVE-POSITION
+// events only (phase.start / handoff / gate.* / intake.supplied / experiment.accepted) — never from
+// test.result / cycle.* / turn.usage / reasoning, and never from a frozen next.json. A feature's
+// deploy-verify runs the FULL merged suite, so the newest test.result belongs to an EARLIER feature;
+// attributing "current" from it flips the board backward. Every surface that needs "the active
+// feature/story/phase/lane" reads THIS one value, so no surface re-derives it (and disagrees).
+// Kind-1 (live) at the live edge; honestly reconstructed from the log prefix when scrubbed (Kind-2).
+export interface RunPosition {
+  feature: string | null;
+  story: string | null;
+  phase: string | null;
+  lane: "plan" | "design" | "build" | "complete";
+  locus: Focus;
+}
 
 export interface DashboardState {
   ok: boolean;
@@ -428,6 +453,10 @@ export interface DashboardState {
   // laneCurrent + pendingGate + blockers, so a step running, a gate parked-at, an escalation, or idle
   // is decided in one place instead of each surface recombining the raw fields (and disagreeing).
   focus: Focus;
+  // The ONE authoritative run position (see RunPosition). `feature`/`phase`/`lane`/`focus`/
+  // `orchestratorActivity.story`/`stories[].active` are all populated FROM this, so every surface
+  // agrees; new surfaces (the test lightbox's live-vs-viewed label) read `runPosition.feature` directly.
+  runPosition: RunPosition;
   lane: "plan" | "design" | "build" | "complete"; // which top bar to emphasize ("plan" = intake/planning, before design starts)
   totalCost: number;
   totalTokens: number;
@@ -449,6 +478,10 @@ export interface DashboardState {
   atEventIndex: number;
   totalEventCount: number;
   atLive: boolean;
+  // Whether the drive process is LIVE (`.consort/drive.pid` names a running process). Surfaced from
+  // SnapshotInputs so surfaces can tell a genuinely-RUNNING step from one whose drive has EXITED
+  // mid-turn (the transport's STOPPED readout). false in replay / when no drive is running.
+  driveAlive: boolean;
   // next.json's generated_at (else generatedAt); null when no snapshot. Describes when the
   // disk snapshot was taken, which is only meaningful at the live edge.
   snapshotAsOf: string | null;
@@ -481,6 +514,11 @@ export interface DashboardState {
     laneLast: Record<string, string | null>;
     laneGate: string | null; // the GATE/checkpoint step id the playhead is parked AT (glows the card)
     atTimestamp: string | null; // timestamp of the event at the playhead, for the clock
+    // Gate KEYS approved AS OF the playhead — ALWAYS the slice-scoped `gatesFromLog(slice)` approvals,
+    // never the live snapshot. The locus (card-state `currentLocus`) picks the furthest APPROVED gate,
+    // so it must read the playhead's approvals, not the run's: scrubbed to "deploy gate awaiting", the
+    // lit gate is DEPLOY, not the run's later-approved PROMOTE. At the live edge slice=full, identical.
+    approvedGatesAtPlayhead: string[];
   };
 }
 

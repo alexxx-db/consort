@@ -28,13 +28,14 @@ import { deriveDriveState, effectiveLoopForStory, isContractStory } from "../sta
 import { runParallelAcLanesLive } from "../../experiment/ac-lane-live.js";
 import { shouldFanOutAcLanes } from "../../experiment/ac-lane-coordinator.js";
 import { parseFailedNodeDetails } from "../../pipeline/batch-decompose.js";
-import { supersededTestCandidates } from "../../architecture/contract-clean.js";
+import { supersededTestCandidates, requestFieldSupersededTestFiles } from "../../architecture/contract-clean.js";
 import { diskArtifactProbe, readDriveContext } from "../state/orchestrator-probe.js";
 import { readPipeline } from "../../pipeline/story-pipeline.js";
 import {
   storyJson, designGuideJson, iaMd, handbackFile, storyAcIds, architectureJson, readAcLayer,
   featureProposalsMd, featureSpecJson, featureTestListJson, acsDir, planningEstimatesJson, cycleDir,
   featureDeployReverifyMarkerJson, testListPatchJson, storyResolved, cyclesRootDir,
+  specReviseScopeJson,
 } from "../../config/consort-paths.js";
 import { kitRoot } from "../../config/kit-bin.js";
 import type { TurnKey } from "./turn-key.js";
@@ -48,6 +49,7 @@ import { storyTestProgress, nextPendingBatch, DEFAULT_BATCH_CAP, storyAcOrder, a
 import { readSupersededTests, readGreenFailure } from "../../smells/supersession.js";
 import { writeEscalation } from "../../gates/escalation.js";
 import { readDeployVerifyAssessMarker, readDeployVerifyScope } from "../../smells/deploy-verify-assess.js";
+import { readReauthorMarker } from "../../smells/reauthor-resilience.js";
 import { readRefactorVerifyAssessMarker } from "../../smells/refactor-verify-assess.js";
 import { readConventions } from "../../architecture/architecture-conventions.js";
 import { deliveredFeatures } from "../status/feature-status.js";
@@ -77,7 +79,11 @@ export type DriveCommand =
   // for the ux-designer role (a headless browser MCP so it can read named reference
   // sites' real fonts/colors/spacing); absent on every other command, so their spawn
   // is unchanged.
-  | { kind: "claude"; role: string; model: string; task: string; resumeKey?: string; effort?: string; fallbackModel?: string; maxBudgetUsd?: number; allowedTools?: string[]; disallowedTools?: string[]; mcpConfig?: string; replay?: { mode?: string; buildMode?: string; story?: string } }
+  // `executor` selects which CLI the shared execRunner envelope spawns for this role turn: "claude"
+  // (default/absent — unchanged) or "copilot" (routes the SAME envelope — session/retry/monitor/
+  // transcript — to spawnCopilotStreaming with copilotBaseArgs). The command shape is otherwise
+  // identical; the model alias is mapped to the ug id at copilot spawn.
+  | { kind: "claude"; role: string; model: string; task: string; resumeKey?: string; effort?: string; fallbackModel?: string; maxBudgetUsd?: number; allowedTools?: string[]; disallowedTools?: string[]; mcpConfig?: string; replay?: { mode?: string; buildMode?: string; story?: string }; executor?: "claude" | "copilot" }
   | { kind: "cli"; bin: string; args: string[] }
   | { kind: "set-phase"; phase: string }
   // Deterministic sprint-backlog projection (the ONE writer): after the PO
@@ -346,15 +352,30 @@ const STATE_OWNERSHIP_CANON =
  *  `reversible-invariant-round-trip` verify then rejects as a forward-only, un-tied test, dead-locking the
  *  assess/repair loop. This reinforces the rule inline, in lockstep with checkTestlistMigrationRevision. */
 const MIGRATION_REVERSIBILITY_CANON =
-  " MIGRATION-REVERSIBILITY TEST (any `migration_reversible` invariant): downgrade to the migration-under-test's" +
-  " OWN `down_revision` – the explicit revision id named in that migration file (for an initial create-table that" +
-  " id is the base) – then `upgrade head`. NEVER a relative `downgrade -1` and NEVER a blind/dynamic `downgrade" +
-  " base` fallback (both revert the WRONG migration / the whole chain; the deterministic `checkTestlistMigrationRevision`" +
-  " and the honest-GREEN `reversible-invariant-round-trip` verify flag them). Mark it `@pytest.mark.migration` and" +
-  " name the test for BOTH directions (downgrade AND upgrade / a \"round-trip\") so coverage maps to the invariant." +
-  " Assert SCHEMA RECREATION only (table + columns + constraints present again after the round-trip), NEVER" +
-  " data-survival: a create-table downgrade (to base) DROPS the table, so \"seeded rows survive\" is UNSATISFIABLE" +
-  " and no product code can green it – authoring that dead-locks the assess/repair loop into HIL.";
+  " MIGRATION-REVERSIBILITY TEST (any `migration_reversible` invariant): a ROUND-TRIP pinned to the" +
+  " migration-under-test's OWN `down_revision` – the explicit revision id named in that migration file. NEVER a" +
+  " relative `downgrade -1` and NEVER a blind/dynamic `downgrade base` fallback (both revert the WRONG migration /" +
+  " the whole chain; the deterministic `checkTestlistMigrationRevision` and the honest-GREEN" +
+  " `reversible-invariant-round-trip` verify flag them). It MUST carry `@pytest.mark.migration` (NON-NEGOTIABLE): the" +
+  " harness runs a marked test in migration-controlled mode on its OWN ephemeral branch and restores head after –" +
+  " WITHOUT the marker the shared DB stays at head, there is no \"before\" state to downgrade into, and the whole" +
+  " round-trip is UNSATISFIABLE no matter how the downgrade is written (the single most common cause of the" +
+  " forward-only dead-lock). Name the test for BOTH directions (downgrade AND upgrade / a \"round-trip\"). The" +
+  " ASSERTION depends on WHICH of two cases this is –" +
+  " decide by whether the invariant's `table` is one THIS feature's migration creates/alters, or a PRE-EXISTING one:" +
+  " (A) OWN-TABLE reversibility – the invariant's table IS created/altered by this migration (a `create_table` in" +
+  " db-design `schema_changes`, its `down_revision` is the base): the downgrade DROPS the table, so assert SCHEMA" +
+  " RECREATION only (table + columns + constraints present again after `upgrade head`). Data-survival is" +
+  " UNSATISFIABLE here – do NOT assert surviving rows. (B) PRE-EXISTING-TABLE SURVIVAL – the invariant's table is" +
+  " NOT in this feature's `schema_changes` (an existing table from a prior feature that this feature's ADDITIVE" +
+  " migration must leave untouched; the PI8/PI9 class): `downgrade` to the ADDITIVE migration's `down_revision`" +
+  " (the existing table + its rows are STILL present – that migration did not create them), SEED rows into the" +
+  " existing table, `upgrade head` (apply the additive migration), assert the seeded rows are UNCHANGED, then" +
+  " `downgrade` (reverse the additive migration) and assert they are STILL present. Data-survival IS the assertion" +
+  " and IS satisfiable – the additive migration's downgrade does not drop a pre-existing table. Authoring (B) as a" +
+  " forward-only \"seed before the migration\" test is WRONG and UNSATISFIABLE: the harness is already at head, so" +
+  " there is no \"before\" to seed into – you MUST downgrade first to create the before-state, or it dead-locks the" +
+  " assess/repair loop into HIL.";
 
 /** Appended to the architect + test-strategist directives so a REVISE re-run knows its cleared prior
  *  is the self-heal's doing, not data loss. On a reflect-revise the co-heal (revise.ts) clears this
@@ -487,24 +508,37 @@ function supersededTestsDirective(consortDir: string, featureId: string, story: 
   }
   if (!acId) return "";
   const sup = readSupersededTests(consortDir, featureId, story, acId);
-  if (!sup) return "";
-  // BATCH the supersession: UNION the Navigator's flagged set with the DETERMINISTIC
-  // dropped-symbol sweep — the SAME `supersededTestCandidates` source that already
-  // pre-localizes the assess advisory (one source of truth; backend + client refs). The
-  // one green-superseded turn then retargets the WHOLE superseded file set at once,
-  // collapsing the wave-by-wave driver refactors that otherwise dominate a contract
-  // story's serial-first AC. Deterministic + complete, so no round re-discovers.
+  // BATCH the supersession: UNION the Navigator's flagged set with the DETERMINISTIC sources — the
+  // dropped-symbol sweep (`supersededTestCandidates`) AND the request-field reconciliation
+  // (`requestFieldSupersededTestFiles`: prior-story tests POSTing to an endpoint this story made a field
+  // REQUIRED on — the backend API callers the Navigator's test-list-only enumeration MISSES). One
+  // green-superseded turn then retargets the WHOLE set at once. Deterministic + complete, so no round
+  // re-discovers — and the reconciliation set fires even when the Navigator flagged nothing for this AC
+  // (the F2 actor-on-EP4 case: S1's test_s1_adjust_*.py 422'd at deploy-verify because they were never flagged).
   let deterministic: string[] = [];
   try {
     deterministic = [...new Set(supersededTestCandidates({ projectDir: dirname(consortDir) }).candidates.map((c) => c.file))];
   } catch {
     /* advisory only: a gate error must never break the directive */
   }
-  const union = Array.from(new Set([...sup.tests, ...deterministic])).sort();
+  let reconciliation: string[] = [];
+  try {
+    reconciliation = requestFieldSupersededTestFiles({
+      projectDir: dirname(consortDir),
+      architectureJson: fs.readFileSync(architectureJson(consortDir, featureId), "utf8"),
+      currentStory: story,
+    });
+  } catch {
+    /* advisory only */
+  }
+  const flagged = sup?.tests ?? [];
+  if (flagged.length === 0 && deterministic.length === 0 && reconciliation.length === 0) return "";
+  const union = Array.from(new Set([...flagged, ...deterministic, ...reconciliation])).sort();
   const list = union.map((t) => `  - ${t}`).join("\n");
+  const reason = sup?.reason ?? "a later story made a request field required on a shared endpoint (prior writers must now supply it)";
   return (
     `\n\nSUPERSEDED TESTS: this AC (${acId}) supersedes behavior encoded in PRIOR tests — the Navigator's flagged` +
-    ` set UNIONED with the deterministic dropped-column sweep (${sup.reason}). The latest AC wins. Refactor ALL of` +
+    ` set UNIONED with the deterministic dropped-column sweep + request-field reconciliation (${reason}). The latest AC wins. Refactor ALL of` +
     ` these (and ONLY these) to the new behavior in ONE pass, alongside the production code, so the honest-GREEN` +
     ` verify holds — do them together, do NOT leave any for a later round:\n${list}\n` +
     `Do NOT touch any other test; an UNflagged failing test is a genuine regression that must stay red and escalate.`
@@ -608,6 +642,20 @@ function consumeHandback(
   consortDir: string,
 ): string {
   const story = "story" in action ? action.story : undefined;
+  // CONSUME-ONCE the scoped spec-revise latch when the spec-author's scoped turn is dispatched. The
+  // marker (specReviseScopeJson) is the derive-latch that makes specRevisePending true so THIS turn is
+  // reached; the SCOPE guidance (which ACs to re-author) travels in the handback brief below. The probe's
+  // old proxy ("the cleared AC file(s) have reappeared") assumed the remedy is ALWAYS to re-author the
+  // SAME flagged ac_id — but a reflect-spec-defect's remedy is often ADDITIVE (author a NEW capture AC and
+  // leave the flagged one dropped), so the cleared file never returns and specRevisePending stays true
+  // FOREVER → the design loop re-dispatches spec-author without advancing (line :81 precedes the ux-ia
+  // step) until the stall guard hard-halts (observed live: F2/S3 actor-seam co-heal, spec-author ×10).
+  // The latch means "spec-author owes exactly ONE scoped turn"; consume it here so the loop advances to
+  // the ux-ia fix (the actual root of a coupled ia+spec defect) next derive. A genuinely unaddressed spec
+  // gap re-fires at the next reflect, which the spent reflect budget turns into a bounded HIL, not a loop.
+  if (action.role === "spec-author" && story !== undefined) {
+    fs.rmSync(specReviseScopeJson(consortDir, featureId, story), { force: true });
+  }
   const file = handbackFile(consortDir, featureId, action.role, story);
   if (!fs.existsSync(file)) return "";
   let note = "";
@@ -1166,6 +1214,27 @@ function roleTaskBody(
           `Write ONLY that file; the orchestrator routes any fix deterministically.`
         );
       }
+      if (action.buildMode === "reauthor") {
+        // Test-RESILIENCE RE-AUTHOR: the deterministic GREEN smell gate flagged a NON-RESILIENT
+        // test THIS Navigator authored (a re-read racing a write, or a fixed-duration wait). The
+        // Navigator edits it resilient; the orchestrator then re-runs the GREEN verify (one-shot).
+        const rm = action.ac ? readReauthorMarker(consortDir, featureId, s, action.ac) : undefined;
+        const flagged = (rm?.flagged_tests ?? []).map((t) => `  ${t}`).join("\n");
+        return (
+          `RE-AUTHOR the NON-RESILIENT test(s) you authored for AC ${action.ac} in story ${s}. The deterministic` +
+          ` resilience gate flagged them as FLAKY BY CONSTRUCTION — they trust a transient/optimistic value or a` +
+          ` timing assumption instead of awaiting a confirmed CONDITION, so they pass only on a retry and give the` +
+          ` gate no signal.\nFlagged test file(s):\n${flagged}\n\n` +
+          `${rm?.remediation ?? ""}\n\n` +
+          `Edit ONLY those test file(s) to be RESILIENT: before any reload / re-read of persisted state, await the` +
+          ` server-CONFIRMED signal the app shows on a durable write (the success flash / a *-success or *-error` +
+          ` status seam / page.waitForResponse(<write endpoint>)) — never assert an optimistic value and then` +
+          ` re-read; and replace any fixed page.waitForTimeout/sleep with a condition wait (expect(...).toBeVisible(),` +
+          ` waitForResponse, waitForURL, waitForLoadState). Keep each assertion's INTENT; just make it deterministic.` +
+          ` Do NOT touch product code. The orchestrator re-runs the GREEN verify after your turn.` +
+          AGENT_TERSE_SUFFIX
+        );
+      }
       if (action.buildMode === "assess") {
         // The assess turn's DETERMINISTIC PRE-LOCALIZATION advisory – the verify's own
         // failure output (start-here), the contract-clean code refs, and the superseded-test
@@ -1277,6 +1346,35 @@ function roleTaskBody(
             ` (write no file, or an empty directives array); the orchestration then raises it to a human. Write ONLY that file.`
           );
         }
+        if (marker?.kind === "test-smell") {
+          // Story-level deploy-verify self-heal ASSESS (TEST-SMELL variant): the full-feature
+          // deploy-verify FAILED on tests a deterministic authoring guard (checkTestSmells)
+          // identified as a DRIVER-FIXABLE smell — they fail EVERYWHERE (not contamination, not a
+          // dropped column), but the APP is correct and the fix is a known localized test edit
+          // (e.g. an over-broad migration-creator finder asserting len == 1). Confirm each is
+          // genuinely the smell (not a real regression) + prescribe the narrow fix.
+          const fixes = marker.smell_fixes ?? [];
+          return (
+            `ASSESS a failed full-feature DEPLOY-VERIFY for story ${s}. The story's own tests are green, but the` +
+            ` full-feature verify FAILED on the tests below. A deterministic test-authoring guard (checkTestSmells)` +
+            ` identified EACH as a DRIVER-FIXABLE authoring SMELL — the APP is NOT the defect; the TEST carries a` +
+            ` localized defect with a known fix (it fails EVERYWHERE, not only under shared-state contamination):\n` +
+            fixes.map((f) => `  ${f.node_id}\n    smell: ${f.smell}\n    fix: ${f.fix}`).join("\n") +
+            `\n\n` +
+            (marker.failure_output
+              ? `OBSERVED failure output (the deploy-verify run) — adjudicate from THIS: a failure shape that matches` +
+                ` the smell (e.g. a migration-owner count of 2 where the test asserts len == 1) confirms it; a failure` +
+                ` unrelated to the smell is a genuine regression:\n\`\`\`\n${marker.failure_output}\n\`\`\`\n\n`
+              : "") +
+            `For EACH test, decide: is it genuinely the authoring smell above (the app is correct) or a GENUINE` +
+            ` regression? For each you confirm is the smell, prescribe the narrow fix (per the smell's fix) WITHOUT` +
+            ` weakening the test's real intent or touching product code.\n` +
+            `Write your directives to ${root}/features/${featureId}/stories/${s}/deploy-verify-scope.json as` +
+            ` {"version":1,"story_id":"${s}","directives":[{"node_id":"<path::test>","directive":"<the narrow fix>"}]}` +
+            ` – one entry per test you confirm. If (rarely) a failure is a GENUINE regression, OMIT it (write no file,` +
+            ` or an empty directives array); the orchestration then raises it to a human. Write ONLY that file.`
+          );
+        }
         return (
           `ASSESS a failed full-feature DEPLOY-VERIFY for story ${s}. The story's own tests are green, but the` +
           ` full-feature verify against the running app FAILED on the tests below. A deterministic classifier` +
@@ -1379,6 +1477,22 @@ function roleTaskBody(
             ` (drop the assertion on it, or point it at the surviving column). Do NOT weaken any still-valid assertion` +
             ` and do NOT change product code.\n` +
             directives.map((d) => `  ${d.node_id}\n    -> ${d.directive}`).join("\n") +
+            `\nEdit ONLY those test files. The orchestrator re-deploys + re-verifies after your turn.`
+          );
+        }
+        if (deployMarker?.kind === "test-smell") {
+          // Story-level deploy-verify self-heal SCOPE (TEST-SMELL variant): the Navigator confirmed
+          // tests carrying a deterministic authoring smell (the APP is correct) + prescribed the
+          // narrow fix per test. Apply EXACTLY those localized edits — do NOT touch product code and
+          // do NOT weaken the test's real intent. The re-deploy re-runs the full verify.
+          const fixes = deployMarker.smell_fixes ?? [];
+          return (
+            `REFACTOR the test-authoring-smell tests the Navigator flagged for story ${s}. Each FAILED the` +
+            ` full-feature deploy-verify because the TEST carries a deterministic authoring defect (the APP is` +
+            ` correct). Apply the Navigator's directive to EACH — a narrow, localized test edit — WITHOUT weakening` +
+            ` the test's real intent and WITHOUT touching product code.\n` +
+            directives.map((d) => `  ${d.node_id}\n    -> ${d.directive}`).join("\n") +
+            (fixes.length ? `\nSmell reference:\n` + fixes.map((f) => `  ${f.node_id}: ${f.smell}`).join("\n") : "") +
             `\nEdit ONLY those test files. The orchestrator re-deploys + re-verifies after your turn.`
           );
         }
@@ -1697,8 +1811,94 @@ export function buildClaudeCommandWithBody(
  * buildClaudeCommandWithBody directly with the executor-assembled prompt (declared preconditions
  * re-injected) instead of the full inline body.
  */
+/** The first REFLOW-SAFE identifier in any of the given texts — a test node-id (`path::test`) or a
+ *  source/test file path — which survives a prompt builder reformatting the surrounding prose. Used by
+ *  the routed-reason guard: if the reason source carries such a token, a correctly-built prompt MUST echo
+ *  it. Null when none of the texts carry one (then the guard cannot probe, so it does not assert). */
+function firstStableReasonToken(...texts: Array<string | undefined>): string | null {
+  for (const t of texts) {
+    if (!t) continue;
+    const nodeId = t.match(/[\w./-]+::[\w.[\]/-]+/);
+    if (nodeId) return nodeId[0];
+    const filePath = t.match(/[\w./-]+\.(?:py|tsx?|jsx?)(?:::[\w.[\]/-]+)?/);
+    if (filePath) return filePath[0];
+  }
+  return null;
+}
+
+/** THE ROUTED-REASON CONTRACT. When the orchestrator routes to a role for a DEFECT/RE-WORK (a build
+ *  `buildMode`), the diagnosis lives in a marker/scope file that mode reads; a correctly-built prompt must
+ *  carry it. Returns a reflow-safe probe token the prompt MUST contain, or null when this action is a
+ *  first-pass lane step / a non-diagnosis turn (reflect/review/post-review refactor) that carries no
+ *  reason by design. ONE place — so a new routed mode that forgets its reason injection is caught here,
+ *  not per-path (the reopen `--reason` silent-drop class). Revise/reopen deliver via the handback brief
+ *  (consumeHandback prepends it to the body), which this does not re-check — it is structurally
+ *  guaranteed + separately tested. */
+export function routedReasonProbe(
+  action: Extract<WorkflowAction, { kind: "invoke-role" }>,
+  cfg: DriveEffectsConfig,
+): string | null {
+  if (!("buildMode" in action) || !("story" in action)) return null;
+  const { consortDir, featureId } = cfg;
+  const s = action.story;
+  const ac = "ac" in action ? action.ac : undefined;
+  // Each case mirrors the EXACT source the matching directive in buildTaskBody injects (so the probe and
+  // the prompt never disagree — the contract test proves it): the navigator ASSESS turns read the raw
+  // failure, the driver REFACTOR/repair turns read the navigator's downstream scope/flagged output.
+  switch (action.buildMode) {
+    case "assess": // navigator: buildGreenFailureAdvisory(green-failure.failureOutput)
+    case "repair": // driver: regressionRepairDirective(green-failure.failureOutput)
+      return firstStableReasonToken(ac ? readGreenFailure(consortDir, featureId, s, ac)?.failureOutput : undefined);
+    case "assess-deploy": // navigator: marker.failure_output (OBSERVED failure output)
+      return firstStableReasonToken(readDeployVerifyAssessMarker(consortDir, featureId, s)?.failure_output);
+    case "refactor-deploy": { // driver: scope.directives[].node_id (the Navigator's per-test scope)
+      const scope = readDeployVerifyScope(consortDir, featureId, s);
+      const fromScope = (scope?.directives ?? []).map((d) => d.node_id).join("\n");
+      return firstStableReasonToken(fromScope, readDeployVerifyAssessMarker(consortDir, featureId, s)?.failure_output);
+    }
+    case "assess-refactor": { // navigator: marker.superseded_advisory / summary
+      const m = readRefactorVerifyAssessMarker(consortDir, featureId, s);
+      return firstStableReasonToken(m?.superseded_advisory, m?.summary);
+    }
+    case "refactor-superseded": // driver: refactorSupersededDirective(marker.flagged_tests)
+      return firstStableReasonToken((readRefactorVerifyAssessMarker(consortDir, featureId, s)?.flagged_tests ?? []).join("\n"));
+    case "reauthor": // navigator: reauthor marker.flagged_tests
+      return firstStableReasonToken(ac ? (readReauthorMarker(consortDir, featureId, s, ac)?.flagged_tests ?? []).join("\n") : undefined);
+    default:
+      // red/green (first-pass), reflect/review/reconcile (gate), refactor (review notes), and
+      // green-superseded (a story-wide aggregation with no single marker) carry no single diagnosis
+      // token to probe — unguarded by design (never a false throw), covered by their own tests.
+      return null;
+  }
+}
+
+/** Dispatch-time ENFORCEMENT of the routed-reason contract, at the single prompt choke point
+ *  (buildClaudeCommand): a routed turn whose assembled prompt does NOT echo its reason probe is a
+ *  silent-drop — the orchestrator routed to the role for a defect but the diagnosis never reached the
+ *  prompt (the reopen `--reason` class). THROW so it is caught in dev/CI; skipped under NODE_ENV=production
+ *  and an explicit escape hatch, so a live run can never be halted by a probe false-positive. */
+export function assertRoutedReasonInPrompt(
+  action: Extract<WorkflowAction, { kind: "invoke-role" }>,
+  cfg: DriveEffectsConfig,
+  task: string,
+): void {
+  if (process.env.NODE_ENV === "production" || process.env.CONSORT_REASON_GUARD === "off") return;
+  const probe = routedReasonProbe(action, cfg);
+  if (probe && !task.includes(probe)) {
+    const mode = "buildMode" in action ? action.buildMode : "?";
+    throw new Error(
+      `consort routed-reason contract: the ${mode} turn for ${action.role}/${"story" in action ? action.story : "?"} ` +
+        `assembled a prompt MISSING its routing reason (probe "${probe}" absent from the task). The orchestrator routed to this ` +
+        `role for a defect but the diagnosis did not reach the prompt — the reopen --reason silent-drop class. Inject the reason ` +
+        `for this buildMode in buildTaskBody (set CONSORT_REASON_GUARD=off to bypass).`,
+    );
+  }
+}
+
 export function buildClaudeCommand(action: Extract<WorkflowAction, { kind: "invoke-role" }>, cfg: DriveEffectsConfig): DriveCommand {
-  return buildClaudeCommandWithBody(action, cfg, buildTaskBody(action, cfg));
+  const body = buildTaskBody(action, cfg);
+  assertRoutedReasonInPrompt(action, cfg, body);
+  return buildClaudeCommandWithBody(action, cfg, body);
 }
 
 /**
@@ -1729,6 +1929,12 @@ function buildCycleCommand(
   }
   if (!("mode" in action) && action.role === "navigator" && "buildMode" in action && action.buildMode === "reflect") {
     return { kind: "cli", bin: CYCLE_BIN, args: ["reflect-gate", "--feature", f, "--story", action.story, "--tdd-dir", cfg.consortDir] };
+  } else if (!("mode" in action) && action.role === "navigator" && "buildMode" in action && action.buildMode === "reauthor") {
+    // The Navigator RE-AUTHORED the flaky test(s) this turn; reauthor-green counts the one-shot
+    // and RE-RUNS the GREEN verify (greenOpenCycle) — greens if now resilient, escalates if the
+    // smell persists.
+    const acFlag = "ac" in action && action.ac ? ["--ac", action.ac] : [];
+    return { kind: "cli", bin: CYCLE_BIN, args: ["reauthor-green", "--feature", f, "--story", action.story, ...acFlag, "--tdd-dir", cfg.consortDir] };
   } else if (!("mode" in action) && action.role === "navigator" && "buildMode" in action && action.buildMode === "assess") {
     const acFlag = "ac" in action && action.ac ? ["--ac", action.ac] : [];
     return { kind: "cli", bin: CYCLE_BIN, args: ["assess-green", "--feature", f, "--story", action.story, ...acFlag, "--tdd-dir", cfg.consortDir] };
@@ -2203,6 +2409,12 @@ export function commandsForAction(action: WorkflowAction, cfg: DriveEffectsConfi
     case "complete":
       return [{ kind: "cli", bin: PIPELINE_BIN, args: ["complete", ...tdd] }];
 
+    case "complete-repair":
+      // The surgical repair's added test is built + green: restore the (still-accepted)
+      // story to done and free the lane. No merge, no teardown — the code already landed
+      // at the original accept; this only closed a test-coverage gap on the feature branch.
+      return [{ kind: "cli", bin: PIPELINE_BIN, args: ["complete-repair", "--story", action.story, ...tdd] }];
+
     case "approve-intake-gate":
       // HITL intake gate: AFTER the PO drafts the intake, BEFORE propose. Interactive, the drive
       // PARKS here (the human reviews/edits/approves via consort-approve-gate --gate intake);
@@ -2255,9 +2467,13 @@ export function commandsForAction(action: WorkflowAction, cfg: DriveEffectsConfi
       // test-list – before the feature deploys. The per-story reflect gate catches
       // per-story design defects; this catches feature-wide coverage a single
       // story cannot see (e.g. an invariant no story's test covers). It enforces
-      // on the advance for ANY approver; a non-zero exit halts the drive.
+      // on the advance for ANY approver. On non-conformance it WRITES a surfaced
+      // `feature-conformance` escalation (--escalate-on-fail) then exits non-zero:
+      // the exit halts the drive (set-phase→deploy is skipped), and the written
+      // escalation means the resume/readState routes raise-to-hil with the repair
+      // resolver — a HITL surface, not a bare `exited 1`.
       return [
-        { kind: "cli", bin: GATE_CONFORMANCE_BIN, args: ["--feature", f, "--tdd-dir", cfg.consortDir] },
+        { kind: "cli", bin: GATE_CONFORMANCE_BIN, args: ["--feature", f, "--tdd-dir", cfg.consortDir, "--escalate-on-fail"] },
         { kind: "set-phase", phase: "deploy" },
       ];
 
@@ -2275,7 +2491,7 @@ export function commandsForAction(action: WorkflowAction, cfg: DriveEffectsConfi
       // Teardown first.
       return deployGateCmds(f, cfg, deployTarget);
 
-    case "deploy-verify-reverify":
+    case "deploy-verify-reverify": {
       // Re-verify after a FAILED feature deploy (issue #198): the gate's approve can
       // never clear stale failed evidence, so the drive re-runs deploy+verify ONCE.
       // Write the bound marker FIRST – its presence + a still-failing verdict on the
@@ -2286,6 +2502,7 @@ export function commandsForAction(action: WorkflowAction, cfg: DriveEffectsConfi
       fs.mkdirSync(dirname(markerFile), { recursive: true });
       fs.writeFileSync(markerFile, JSON.stringify({ routed_at: new Date().toISOString() }, null, 2) + "\n");
       return deployGateCmds(f, cfg, deployTarget);
+    }
 
     case "approve-deploy-gate":
       return [

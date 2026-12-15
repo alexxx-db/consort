@@ -25,7 +25,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { DriveState, WorkflowAction } from "../../../consort/orchestrator/drive/orchestrator-drive.js";
-import { nextTransition } from "../../../consort/orchestrator/drive/orchestrator-drive.js";
+import { nextTransition, actionLane } from "../../../consort/orchestrator/drive/orchestrator-drive.js";
 import { driverBoundOptions, type DriverBound } from "../../../consort/orchestrator/drive/orchestrator-run.js";
 import { describeAction, gateEnactCommand, type EnactCommand } from "../../../consort/logging/orchestrator-logging.js";
 import { deriveFeaturePhase, summarizeStories, type StoryStatusEntry } from "./feature-status.js";
@@ -131,6 +131,10 @@ export interface NextContext {
    *  its resume command. Without this, a `--only design` run's resume silently falls back
    *  to the full transition and a spec-gate approval jumps the feature into build. */
   bound?: string;
+  /** The run's deploy target (`consort-config`/run-config `deploy_target`, default "local"), read back
+   *  from `.consort/run-config.json` alongside `bound`. Threaded into the "Deploy the feature" enact so
+   *  it carries the run's real target (`--deploy-target <t>`) rather than relying on the CLI default. */
+  deployTarget?: string;
   /** ISO timestamp for generated_at (injectable for deterministic tests). */
   now?: string;
   /** Per-story derived rows (feature scope), for the reconciled state + phase.
@@ -168,10 +172,34 @@ function boundTransition(bound: string | undefined): ((s: DriveState) => Workflo
 /** The universal "resume the drive to the next stop" enact for a scope. Threads the run's
  *  durable `--only <phase>` bound back in so a resume stays in the phase the run was launched
  *  in (a `/design` run keeps designing + stops at design-complete; it never jumps into build). */
-function resumeCommand(ctx: NextContext): EnactCommand {
+function resumeCommand(ctx: NextContext, action?: WorkflowAction): EnactCommand {
   if (ctx.sprint && !ctx.featureId) return { bin: "consort-drive", args: ["--sprint", ctx.sprint] };
   const args = ["--feature", ctx.featureId ?? "<feature-id>"];
-  if (ctx.bound && DRIVE_ONLY_BOUNDS.has(ctx.bound)) args.push("--only", ctx.bound);
+  // Thread `--only <phase>` ONLY for a run launched with a drive-only bound (design|build|deploy); a
+  // full/unbounded run stays unbounded (no `--only`). WITHIN a bound, prefer the NEXT ACTION's own lane
+  // so the resume actually carries out the named action. The bug this fixes: a `--only build` run that
+  // reaches a not-yet-designed story's "dispatch spec-author for design" action re-emitted the stale
+  // `--only build` bound, which no-ops ("build already complete") on a design action — the action's lane
+  // is `design`, so emit `--only design`. When the action's lane and the bound agree (the common case)
+  // this is identical to before.
+  let phase: string | undefined;
+  if (ctx.bound && DRIVE_ONLY_BOUNDS.has(ctx.bound)) {
+    const actionPhase = action ? actionLane(action) : undefined;
+    phase = actionPhase && DRIVE_ONLY_BOUNDS.has(actionPhase) ? actionPhase : ctx.bound;
+  }
+  if (phase) args.push("--only", phase);
+  return { bin: "consort-drive", args };
+}
+
+/** The enact for the "Deploy the feature" step (feature-complete): advance the run into the DEPLOY
+ *  phase. NOT `resumeCommand` — a feature-complete action's lane is "coarse" (a phase transition, not a
+ *  drive-only bound), so resumeCommand would fall back to the run's stale `--only build` bound, which
+ *  no-ops ("build already complete") instead of deploying. Emit the deploy phase explicitly and thread
+ *  the run's `--deploy-target` so the command carries its real target (default local) rather than
+ *  relying on the CLI default. */
+function deployCommand(ctx: NextContext): EnactCommand {
+  const args = ["--feature", ctx.featureId ?? "<feature-id>", "--only", "deploy"];
+  if (ctx.deployTarget) args.push("--deploy-target", ctx.deployTarget);
   return { bin: "consort-drive", args };
 }
 
@@ -358,7 +386,7 @@ export function buildNextOptions(action: WorkflowAction, ctx: NextContext): Next
           title: "Resume the drive (after resolving the blocker below)",
           hil_prompt: "Once the blocker under `blockers` is resolved, resume the drive?",
           kind: "action",
-          enact: resumeCommand(ctx),
+          enact: resumeCommand(ctx, action),
           note: "Clear the escalation (and any blocking smell) named in blockers first; the drive will re-derive and retry.",
         },
         holdOption(),
@@ -374,7 +402,7 @@ export function buildNextOptions(action: WorkflowAction, ctx: NextContext): Next
           title: "Resume the drive (promotion)",
           hil_prompt: `Continue promotion (${describeAction(action, { featureId: ctx.featureId })})?`,
           kind: "action",
-          enact: resumeCommand(ctx),
+          enact: resumeCommand(ctx, action),
           outward_facing: true,
         },
         holdOption(),
@@ -396,7 +424,7 @@ export function buildNextOptions(action: WorkflowAction, ctx: NextContext): Next
           title: "Deploy the feature",
           hil_prompt: "Every story is built + accepted. Deploy the feature (local working-software check) and enter promotion?",
           kind: "action",
-          enact: resumeCommand(ctx),
+          enact: deployCommand(ctx),
         },
         holdOption(),
       ];
@@ -409,7 +437,7 @@ export function buildNextOptions(action: WorkflowAction, ctx: NextContext): Next
           title: "Resume the drive",
           hil_prompt: `Resume the drive to carry out: ${describeAction(action, { featureId: ctx.featureId })}?`,
           kind: "action",
-          enact: resumeCommand(ctx),
+          enact: resumeCommand(ctx, action),
         },
         holdOption(),
       ];
@@ -454,9 +482,22 @@ function blockersOf(state: DriveState): NextBlocker[] {
       // improvising a hand-edit of .consort/escalations/ or smells.json to move the run forward.
       resolver: { bin: "consort-resolve-escalation", args: ["--id", e.id, "--resolution", "<what you fixed>"] },
       resolver_hint:
-        `Fix the root cause, then run: consort-resolve-escalation --id ${e.id} --resolution "<what you fixed>" ` +
-        `(clears this escalation AND any blocking smell, keeps the audit trail), then resume the drive. ` +
-        `Do NOT hand-edit or delete the escalation file or smells.json to move forward – that desyncs on-disk state.`,
+        // A feature-conformance halt (an uncovered/mis-shaped persistence invariant at the feature-
+        // complete backstop) has a SPECIFIC fix the generic resolve-escalation hint would hide — name
+        // the `repair` path directly so it is discoverable from `consort-next`, not only in the triage.
+        e.source === "feature-conformance"
+          ? `A declared persistence invariant is UNCOVERED or covered by a WRONG-SHAPED test. Close it on the ` +
+            `ACCEPTED story (NOT \`--only design\`, which no-ops on the frozen gate): ` +
+            `consort-pipeline repair --feature <F> --story <S> --gap uncovered-invariant --invariant <PIx> --approver <you>, ` +
+            `then consort-pipeline complete-repair --feature <F> --story <S> (the exact command is in this escalation's ` +
+            `how_to_resolve). A transactional invariant needs an atomicity/rollback test (the F2 T19 shape), NOT a migration ` +
+            `round-trip. Then clear: consort-resolve-escalation --id ${e.id} --resolution "<what you fixed>". ` +
+            `Full ladder: skills/consort/references/escalation-triage.md.`
+          : `Fix the root cause, then run: consort-resolve-escalation --id ${e.id} --resolution "<what you fixed>" ` +
+            `(clears this escalation AND any blocking smell, keeps the audit trail), then resume the drive. ` +
+            `Do NOT hand-edit or delete the escalation file or smells.json to move forward – that desyncs on-disk state. ` +
+            `For the PROPORTIONATE remediation (repair vs scoped reopen-from-<role> vs full revise, and the two ` +
+            `migration-reversibility test shapes), see the triage guide: skills/consort/references/escalation-triage.md.`,
     },
   ];
 }
@@ -495,7 +536,14 @@ export function buildNextSnapshot(
   // An explicit transition (tests) wins; otherwise derive it from the run's durable bound so
   // `next` computes the SAME action the bounded drive would (a design-bound run surfaces the
   // design-only transition, never a build action), falling back to the full nextTransition.
-  const action = (transition ?? boundTransition(ctx.bound) ?? nextTransition)(state);
+  // A sprint whose committed backlog is fully delivered parks at a terminal `done` (a clean stop),
+  // not the stale planning-complete checkpoint — so a FINISHED hands-off sprint reads as at-a-stop
+  // (awaiting_human/done) for clean-stop-gated ops like consort-upgrade. An explicit transition
+  // (tests) still wins; otherwise sprintDelivered short-circuits the planning transition.
+  const action: WorkflowAction =
+    !transition && state.sprintDelivered
+      ? { kind: "done" }
+      : (transition ?? boundTransition(ctx.bound) ?? nextTransition)(state);
   const stories: Record<string, string> = {};
   for (const s of ctx.stories ?? []) stories[s.story_id] = s.status;
   const nextState: NextState = {
@@ -581,10 +629,13 @@ export function readFeatureNextSnapshot(
   // Read the run's durable phase bound from run-config.json HERE (the single disk-reading
   // builder the drive's auto-emit and the CLI both go through), so both surfaces compute the
   // bounded transition + re-emit `--only <phase>` from one place. An explicit ctx.bound wins.
-  const bound = ctx.bound ?? readRunConfig(consortDir)?.bound;
+  const runConfig = readRunConfig(consortDir);
+  const bound = ctx.bound ?? runConfig?.bound;
+  const deployTarget = ctx.deployTarget ?? runConfig?.deploy_target;
   return buildNextSnapshot("feature", state, {
     ...ctx,
     ...(bound ? { bound } : {}),
+    ...(deployTarget ? { deployTarget } : {}),
     featureId,
     stories: summarizeStories(consortDir, featureId),
     storyReview: buildStoryReview(consortDir, featureId),

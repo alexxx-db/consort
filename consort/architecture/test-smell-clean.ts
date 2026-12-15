@@ -18,6 +18,7 @@
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, extname } from "node:path";
+import { describesMigrationRoundTrip } from "../orchestrator/validators/conformance/artifact-conformance.js";
 import {
   resolveConsortDir,
   featuresDir,
@@ -57,6 +58,7 @@ export type TestSmellName =
   | "fixed-key-e2e"
   | "migration-marker-presence"
   | "relative-migration-revision"
+  | "migration-creator-uniqueness"
   | "reversible-invariant-round-trip"
   | "pytest-bdd-parse-conversion"
   | "dropped-column-dangling-reference"
@@ -64,7 +66,22 @@ export type TestSmellName =
   | "dsn-inline-credentials"
   | "unpinned-schema-diff-baseline"
   | "psycopg2-pgcode-attr"
-  | "dropped-column-test-reference";
+  | "dropped-column-test-reference"
+  // Test-RESILIENCE family: a test that trusts a transient/optimistic value or a timing
+  // assumption instead of awaiting a confirmed CONDITION — flaky by construction.
+  | "e2e-reread-without-confirmation"
+  | "e2e-timing-dependent-wait"
+  // An e2e that computes its EXPECTED value by reading a database OUT-OF-BAND (a child-process
+  // shell-out — execFileSync/spawn of `uv run python`/`psql` — or a direct pg/SessionLocal client
+  // inside the spec) instead of the app's own /api response. That second connection re-resolves its
+  // own DATABASE_URL, so it reads a DIFFERENT database than the Playwright webServer serves; the
+  // assertion compares the UI (backend's DB) against an unrelated DB (and is a racy out-of-band read).
+  | "e2e-out-of-band-db-read"
+  // A migration round-trip test that holds a DB session's read transaction open ACROSS the
+  // slow Alembic up/down DDL — the idle connection is terminated by Postgres'
+  // idle_in_transaction_session_timeout, so the test fails on any migration slower than the
+  // timeout. Non-resilient by construction; the read must be committed/rolled-back before the migration.
+  | "migration-idle-transaction";
 
 /** Test-smell classes that CANNOT be closed by a surgical Driver repair (narrow a catch,
  *  drop a teardown): they require RE-AUTHORING the test's mechanics, which a Driver
@@ -92,6 +109,23 @@ export const AUTHOR_LAYER_TEST_SMELLS: ReadonlySet<TestSmellName> = new Set<Test
   "unpinned-schema-diff-baseline",
 ]);
 
+/** The test-RESILIENCE family: a test that trusts a transient/optimistic value or a timing
+ *  assumption instead of awaiting a confirmed CONDITION (flaky by construction). These are NOT
+ *  in AUTHOR_LAYER_TEST_SMELLS (which HIL-escalates): instead the build-cycle routes an AUTO
+ *  Navigator RE-AUTHOR turn (the Navigator who authored the test edits it resilient), then
+ *  re-verifies — one-shot. Caught at authoring, so a flaky test never reaches deploy/CI (the
+ *  F5 -> F2 @T78 class). */
+export const RESILIENCE_TEST_SMELLS: ReadonlySet<TestSmellName> = new Set<TestSmellName>([
+  "e2e-reread-without-confirmation",
+  "e2e-timing-dependent-wait",
+  "migration-idle-transaction",
+  // The fix is a test RE-AUTHOR (read the expected value from the /api response the UI consumes,
+  // like the resilient sibling), never a Driver surgical repair — a scoped/delta'd whole-table-aggregate
+  // repair can't green a count read from the WRONG database. So it routes a one-shot Navigator re-author
+  // instead of churning assess->repair rounds and HIL'ing (the F6/S2 @T36 integrity-probe class).
+  "e2e-out-of-band-db-read",
+]);
+
 export interface TestSmellViolation {
   smell: TestSmellName;
   /** Project-relative file path. */
@@ -111,6 +145,12 @@ export interface TestSmellCleanResult {
   remediation?: string;
 }
 
+/** The subset of a scan's violations that are test-RESILIENCE smells (route the Navigator
+ *  RE-AUTHOR turn, not HIL and not a Driver repair). */
+export function resilienceViolations(result: TestSmellCleanResult): TestSmellViolation[] {
+  return result.violations.filter((v) => RESILIENCE_TEST_SMELLS.has(v.smell));
+}
+
 const DEFAULT_TEST_DIRS = ["tests", "client/tests"];
 export const DEFAULT_MIGRATION_DIRS = ["alembic/versions", "migrations", "db/migrations", "src/migrations"];
 const EXCLUDE_DIR = /(^|\/)(node_modules|\.git|\.venv|venv|__pycache__|dist)(\/|$)/;
@@ -125,7 +165,7 @@ function walk(dir: string, keep: (abs: string) => boolean, out: string[] = []): 
   }
   for (const e of entries) {
     const abs = join(dir, e);
-    let st;
+    let st: import("node:fs").Stats;
     try {
       st = statSync(abs);
     } catch {
@@ -206,6 +246,8 @@ const SMELL_FIX: Record<TestSmellName, string> = {
     "a downgrade/upgrade test without @pytest.mark.migration runs on the SHARED verify DB and drops/alters its live schema for every other test. Add @pytest.mark.migration so the verify harness routes it to its OWN ephemeral branch (single-step downgrade -1 + upgrade head, never downgrade base)",
   "relative-migration-revision":
     "a reversibility test asserts a NAMED column is absent after a RELATIVE `downgrade -1` (and/or restores with `upgrade head`) – this assumes THAT column's migration is the current head, so the moment a later feature stacks a migration on top, `-1` reverses the WRONG migration and the column-absence assertion can never pass again (the F6/S1-broke-F1/S3 par_level class). Pin the migration's OWN revision instead: downgrade to its down_revision and upgrade to its revision, so the round-trip validates THIS migration independent of any later head",
+    "migration-creator-uniqueness":
+    "this test LOCATES the migration that creates/owns a table by matching the BARE table name across migration sources (e.g. `owners = [s for s in script.walk_revisions() if \"stock_adjustments\" in Path(s.path).read_text()]`) and asserts there is exactly ONE such migration (`len(owners) == 1`). That assumes nothing else ever names the table — but a LATER story that ADDITIVELY evolves it (an index / constraint / FK migration, exactly what an additive migration + a reversible invariant legitimately permit) adds a SECOND migration whose source also names the table, so `len == 1` flips to `2 == 1` and the test goes perma-red on a CORRECT app (the F2/S3 `ix_stock_adjustments_*` class — the same later-story-moves-the-target time-bomb as the relative `downgrade -1` smell). Key on the CREATE OP: require BOTH the `create_table` operation AND the table name in the migration source — `src = Path(s.path).read_text(); if \"create_table\" in src and \"stock_adjustments\" in src` — which is unique BY CONSTRUCTION (exactly one migration creates a table) so `len(creators) == 1` stays true no matter how many later migrations touch it. Do NOT use a literal `'op.create_table(\"stock_adjustments\"' in src` predicate: it matches ZERO files under the standard alembic CONSTANT idiom (`TABLE = \"stock_adjustments\"; op.create_table(TABLE)`), because the call site reads `op.create_table(TABLE)`, not the quoted name — the two-token form is constant-safe. (A finder already referencing `create_table` is the correct shape and is NOT flagged; nor is an alembic single-head check `len(get_heads()) == 1`.)",
   "reversible-invariant-round-trip":
     "a migration_reversible persistence invariant is covered by a FORWARD-ONLY test (no downgrade), which does not exercise reversibility – and on an already-migrated shared branch a forward-only seed-then-migrate is unsatisfiable. Re-author as an explicit round-trip (downgrade → seed/migrate → upgrade → assert), or retag the reversible invariant's coverage to the round-trip test that performs it",
   "pytest-bdd-parse-conversion":
@@ -220,6 +262,14 @@ const SMELL_FIX: Record<TestSmellName, string> = {
     "this test runs the parent-aware `lakebase-schema-diff` with NO --against/--comparison-branch, so the CLI resolves the comparison branch from metadata = the branch's OWN parent (sourceBranchId). Under the build-lane verify the test runs on an ephemeral CHILD of the experiment branch, whose parent is ALREADY migrated to head — the parent-aware diff is EMPTY, so an assertion that it lists a column added/removed can never pass by ANY product change (the outcome depends on branch topology, not code: the F6/S3 T44 class). Pin a FIXED baseline: pass `--against <pre-migration branch>` (the feature base / main), OR assert the migration's OWN before/after on an isolated @pytest.mark.migration branch (downgrade to its down_revision, capture schema, upgrade head, compare). A diff invocation WITH --against is fine and is not flagged.",
   "dropped-column-test-reference":
     "this TEST inserts into / selects / asserts a column that a CONTRACT migration in this feature DROPPED, and the file performs no downgrade — so it runs against HEAD where the column no longer exists and dies with a ProgrammingError ('column does not exist'), even though the app is correct (the F6/S3 cross-story supersession class: a prior story's test still references tracking_code after S3 drops it). `opt2` scopes the per-cycle backend suite to the current story, so a prior-story test like this is NOT run per-cycle and only fails LATER at the full deploy-verify as a HALT. Refactor the superseded reference: drop the dropped column from the INSERT/SELECT/assertion, or retarget it to the surviving columns (e.g. batch_number/serial_number). Do NOT re-add the column to the model or edit the migration to hide it. (A migration round-trip test that re-adds the column via its own downgrade is legitimate and is not flagged — this only flags pure-HEAD references.)",
+  "e2e-reread-without-confirmation":
+    "this Playwright e2e asserts a value, RE-READS it (page.reload() or a page.goto() back to the view), then re-asserts the same value to prove PERSISTENCE — but it never awaits a SERVER-CONFIRMED signal before the re-read, so it races the still-in-flight write. The pre-re-read assertion is satisfied by the OPTIMISTIC UI (the row shows the new value before the write resolves), then the reload/goto fetches from the DB; when the re-read beats the commit the DB still has the OLD value and the test fails — intermittently in isolation (the write is fast), DETERMINISTICALLY under full-suite/CI load (the write is slow). A test that only passes on a retry is not resilient and gives the gate no signal (the F5 -> F2 @T78 class). Make it RESILIENT: before the re-read, await the server-CONFIRMED signal the app emits on a durable write — the success flash / a `*-success` (or `*-error`) status element / `page.waitForResponse(<the write endpoint>)` — exactly as the resilient sibling test does; THEN reload and re-assert. Never assert on an optimistic value and immediately re-read.",
+  "e2e-timing-dependent-wait":
+    "this test waits a FIXED DURATION (page.waitForTimeout(n) / a bare setTimeout/sleep) instead of awaiting a CONDITION. A hardcoded sleep is flaky by construction: too short under load (the thing never happened yet -> fails) and wasteful otherwise — 'sleep and hope'. It passes on a fast/idle machine and fails under full-suite/CI load, the same non-deterministic signal as a flaky test. Replace the fixed wait with an await of the actual condition: `await expect(locator).toBeVisible()` / `toHaveText(...)` (Playwright auto-waits with a timeout), `page.waitForResponse(<endpoint>)`, `page.waitForURL(...)`, or `page.waitForLoadState('networkidle')`. Never gate a test on wall-clock time.",
+  "e2e-out-of-band-db-read":
+    "this Playwright e2e computes its EXPECTED value by reading a database OUT-OF-BAND — a child-process shell-out (`execFileSync`/`spawn` of `uv run python` or `psql`) or a direct `pg`/`SessionLocal` client opened inside the spec — instead of the app's own `/api` response. That second connection re-resolves DATABASE_URL from its own env/.env, so it reads a DIFFERENT database than the Playwright webServer backend serves: the UI renders the backend's value and the assertion compares it against an UNRELATED database, so the two counts drift apart (the UI count climbs as the test seeds while the out-of-band count sits frozen — the F6/S2 @T36 integrity-probe class). It is also an out-of-band whole-table read, racy under the full suite. A `whole-table-aggregate` scope/delta repair CANNOT green it — the count is from the wrong DB — so it needs the test RE-AUTHORED, not a surgical repair. Take the expected value from the SAME `/api` response the UI consumes: `const body = await (await page.waitForResponse(r => new URL(r.url()).pathname === '<endpoint>')).json()`, then assert the UI renders ITS value — exactly as the resilient sibling test does. Never open a second DB connection from an e2e test; the backend's own SQL count is a backend integration test's job.",
+  "migration-idle-transaction":
+    "this migration round-trip test reads through a DB session (a SELECT / .execute / .query — directly or via a read helper like snapshot()) and then runs the slow Alembic DDL (`command.upgrade`/`command.downgrade`, or `alembic upgrade/downgrade`) WITHOUT committing/rolling-back that read first. A non-autocommit session leaves its connection `idle in transaction` across the migration; Postgres' `idle_in_transaction_session_timeout` (the app's runtime safety net) then TERMINATES it, so the next read raises `IdleInTransactionSessionTimeout` — intermittently when the migration is fast, DETERMINISTICALLY when it is slow (full-suite/CI load, or a big DDL). The migration's up/down may be perfectly reversible; the flaw is transaction hygiene. Make it RESILIENT: commit or roll back (or close) the read transaction BEFORE each migration call — e.g. have snapshot() do `rows = session.execute(...).all(); session.rollback(); return rows`, or read each snapshot through a fresh short-lived `with engine.connect() as c:` connection. Never hold a session's read transaction open across a migration. The assertion (data survives the round-trip) is unchanged.",
   "psycopg2-pgcode-attr":
     "this test reads the SQLSTATE off a DB exception via `.pgcode` (e.g. `exc.value.orig.pgcode`) — a psycopg2 attribute — but the scaffold runs psycopg3, where a raised DBAPIError's SQLSTATE is `.sqlstate` and `.pgcode` does NOT exist, so the assertion dies with `AttributeError: '<X>Violation' object has no attribute 'pgcode'` even though the constraint fired correctly. The verify then reads as a FAILURE on a working app (the F6/S1 T12/T18 class). Use the psycopg3 attribute: `exc.value.sqlstate` (preferred) or `exc.value.orig.sqlstate` / `exc.value.diag.sqlstate`; compare it to the SQLSTATE string (e.g. '23505' unique, '23514' check). A surgical attribute swap — no production/driver shim.",
 };
@@ -425,15 +475,11 @@ function checkReversibleInvariantRoundTrip(projectDir: string): TestSmellViolati
       // apart (e.g. "a single-step downgrade … removes the par_level column …; a
       // subsequent upgrade re-adds …"), flagging it "forward-only" and bouncing a
       // correct test to the HIL. Naming both directions IS the round-trip signal.
-      const hasRoundTrip = covering.some((it) => {
-        const d = it.description ?? "";
-        // Match the verb STEMS, not the exact words, so gerund/past-tense forms count:
-        // "Downgrading to its own down_revision then upgrading head" IS a round-trip even
-        // though the bare words "downgrade"/"upgrade"/"round-trip" never appear. The prior
-        // exact-word regex (\bdowngrade\b / \bupgrade\b) false-negatived that genuine T9
-        // round-trip and bounced a correct test to the HIL.
-        return (/\bround.?trip\b/i.test(d)) || (/\bdowngrad\w*/i.test(d) && /\bupgrad\w*/i.test(d));
-      });
+      // ONE shared detector with the DESIGN-TIME gate (checkMigrationReversibleShape) so design +
+      // build can never disagree on what counts as a round-trip description (verb STEMS, both
+      // directions in any order/distance, or "round-trip"). A forward-only description now fails at
+      // DESIGN (the test_list gate), so a regen can't revert it to forward-only and reach this build smell.
+      const hasRoundTrip = covering.some((it) => describesMigrationRoundTrip(it.description ?? ""));
       // ONLY flag a COVERED-but-forward-only invariant — this smell is about round-trip QUALITY, not
       // coverage. An UNCOVERED reversible invariant (covering.length === 0) is a coverage concern
       // owned by checkPersistenceCoverage, which is story-anchored (an invariant whose migration is a
@@ -468,6 +514,243 @@ function projectDeclaresPsycopg2(projectDir: string): boolean {
   return false;
 }
 
+/** Split spec lines into top-level `test(`/`it(` block ranges `[from, to)`. Spec files
+ *  list tests flat, so top-level openers approximate block boundaries (where the Navigator
+ *  authors them). */
+function testBlockRanges(lines: string[]): Array<[number, number]> {
+  const BLOCK_START = /^\s*(?:test|it)\s*\(/;
+  const starts: number[] = [];
+  lines.forEach((l, i) => {
+    if (BLOCK_START.test(l)) starts.push(i);
+  });
+  return starts.map((from, k) => [from, k + 1 < starts.length ? starts[k + 1] : lines.length]);
+}
+
+/**
+ * e2e-reread-without-confirmation (test-resilience family). Within a Playwright
+ * `test(...)`/`it(...)` block, a RE-READ of persisted state — `page.reload()` or a
+ * `page.goto(...)` back to a view — used to re-assert a value (a value assertion both
+ * BEFORE and AFTER the re-read: the "assert X, re-read, re-assert X" round-trip) with
+ * NO server-CONFIRMED signal awaited before the re-read. Confirmed signals: the
+ * success/error status element the app renders only AFTER the write resolves (a
+ * `*-success`/`*-error`/`data-flash`/status/toast testid or attribute), or an explicit
+ * `page.waitForResponse` / `waitForLoadState`. Without one, the pre-re-read assertion is
+ * satisfied by the OPTIMISTIC UI and the re-read races the write — non-resilient. The
+ * value-assert-BEFORE gate keeps a setup `goto` (initial navigation, no prior assertion)
+ * from tripping it. Returns the 1-based line of each offending re-read. Pure: string-only.
+ */
+export function e2eRereadWithoutConfirmation(lines: string[]): number[] {
+  const out: number[] = [];
+  const REREAD = /\bpage\s*\.\s*(?:reload|goto)\s*\(/;
+  const VALUE_ASSERT = /\b(?:toHaveText|toHaveValue|toContainText)\s*\(/;
+  // A durable-write CONFIRMATION the app only shows AFTER the server responds.
+  const CONFIRM =
+    /data-flash|getByTestId\(\s*["'`][^"'`]*(?:success|error|confirm|saved|toast|status)[^"'`]*["'`]|waitForResponse|waitForLoadState/i;
+  // A CALL to a local helper whose BODY awaits a CONFIRM is itself a confirmation — the resilient
+  // ENCAPSULATION pattern (a `file()`/`submit()` helper that POSTs + awaits the success seam, then the
+  // test re-reads). The detector scans only the test block's own lines, so without crediting these calls
+  // it false-positives on a correctly-resilient test whose write is confirmed inside the helper, not inline
+  // — a spurious HIL no re-author can ever clear (bed F6/S1 T29: the write is confirmed in `file()`).
+  const confirmHelpers = confirmingHelperNames(lines, CONFIRM);
+  const HELPER_CALL = confirmHelpers.size
+    ? new RegExp(`\\b(?:${[...confirmHelpers].map(escapeRegExp).join("|")})\\s*\\(`)
+    : null;
+  const confirms = (line: string): boolean => CONFIRM.test(line) || (HELPER_CALL !== null && HELPER_CALL.test(line));
+  for (const [from, to] of testBlockRanges(lines)) {
+    for (let i = from; i < to; i++) {
+      if (!REREAD.test(lines[i])) continue;
+      let confirmedBefore = false;
+      let valueBefore = false;
+      for (let j = from; j < i; j++) {
+        if (confirms(lines[j])) confirmedBefore = true;
+        if (VALUE_ASSERT.test(lines[j])) valueBefore = true;
+      }
+      if (confirmedBefore) continue; // resilient: a confirmed signal (inline or via a helper) was awaited first
+      if (!valueBefore) continue; // setup nav / read-only reload (no optimistic pre-assert) — not this smell
+      // The re-assert must TIGHTLY follow THIS re-read to be the raced round-trip. If a confirmed
+      // signal OR a SUBSEQUENT re-read appears before the next value assertion, this goto/reload is
+      // not the one being raced — it is a FORWARD navigation to perform the write, whose real
+      // (confirmed) re-read comes later. Without this the detector pairs the initial pre-write read
+      // with the final post-confirm re-assert and false-positives on a resilient test (bed F6/S2 T49).
+      let valueAfter = false;
+      for (let j = i + 1; j < to; j++) {
+        if (confirms(lines[j]) || REREAD.test(lines[j])) break;
+        if (VALUE_ASSERT.test(lines[j])) { valueAfter = true; break; }
+      }
+      if (valueAfter) out.push(i + 1); // persistence round-trip with no confirmation before the re-read
+    }
+  }
+  return out;
+}
+
+/** Escape a string for literal use inside a RegExp (helper names → an alternation). */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** The source of the function whose definition starts at `defLine` — from its opening `{` to the matching
+ *  `}` (brace-count, string-naive: good enough for a resilience heuristic). Empty when the def has no block
+ *  body within a couple of lines (an expression arrow, which never encloses an awaited CONFIRM). */
+function functionBodyFrom(lines: string[], defLine: number): string {
+  let depth = 0;
+  let started = false;
+  const out: string[] = [];
+  for (let i = defLine; i < lines.length; i++) {
+    if (!started && i > defLine + 2) break; // no block body near the def → nothing to scan
+    for (const ch of lines[i]) {
+      if (ch === "{") { depth++; started = true; }
+      else if (ch === "}") depth--;
+    }
+    if (started) out.push(lines[i]);
+    if (started && depth <= 0) break;
+  }
+  return out.join("\n");
+}
+
+/** Names of local helper functions in the file whose BODY awaits a durable-write CONFIRMATION. A test that
+ *  CALLS one before a re-read has confirmed the write even though the signal is not inline (the resilient
+ *  `file()`/`submit()` encapsulation). Crediting these trades a rare false-negative for removing a class of
+ *  false-POSITIVE the detector cannot otherwise clear — the direction this family already prefers. Pure. */
+function confirmingHelperNames(lines: string[], CONFIRM: RegExp): Set<string> {
+  const names = new Set<string>();
+  const DEF =
+    /(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = DEF.exec(lines[i]);
+    if (!m) continue;
+    const name = m[1] || m[2] || m[3];
+    if (!name) continue;
+    if (CONFIRM.test(functionBodyFrom(lines, i))) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * e2e-timing-dependent-wait (test-resilience family). A FIXED-DURATION wait —
+ * `page.waitForTimeout(n)` or a bare `setTimeout`/`sleep(n)` await — instead of awaiting a
+ * CONDITION. Flaky by construction (too short under load, wasteful otherwise). Returns the
+ * 1-based line of each occurrence. Pure: string-only. (A `waitForTimeout(0)` micro-yield is
+ * still flagged — prefer an explicit condition; the fix guidance covers the alternatives.)
+ */
+export function e2eTimingDependentWait(lines: string[]): number[] {
+  const out: number[] = [];
+  const TIMING = /\b(?:waitForTimeout|setTimeout)\s*\(|\bawait\s+sleep\s*\(/;
+  lines.forEach((l, i) => {
+    if (TIMING.test(l)) out.push(i + 1);
+  });
+  return out;
+}
+
+/**
+ * e2e-out-of-band-db-read (test-resilience family). An e2e that reads a database OUT-OF-BAND to get an
+ * expected value, instead of the app's own `/api` response:
+ *  - a child-process exec (`execFileSync`/`execSync`/`spawnSync`/`spawn`) whose command/args reach a DB
+ *    (`uv`/`python`/`psql`, or an embedded `SessionLocal`/`sqlalchemy`/`psycopg`/SQL `SELECT`/`COUNT`); or
+ *  - a direct JS Postgres client opened in the spec (`new pg.Pool/Client`, `new Pool/Client`,
+ *    `createConnection(`, `require('pg')`, `knex(`).
+ * That second connection re-resolves its own DATABASE_URL -> a DIFFERENT database than the Playwright
+ * webServer serves, so the assert compares two databases (and is a racy out-of-band whole-table read).
+ * Returns the 1-based line of each occurrence. Pure: string-only. Reading through the app over `/api`
+ * (`request.post`, `page.waitForResponse`, `fetch`) is the resilient pattern and is NOT flagged.
+ */
+export function e2eOutOfBandDbRead(lines: string[]): number[] {
+  const out = new Set<number>();
+  const EXEC = /\b(?:execFileSync|execSync|spawnSync|spawn)\s*\(/;
+  // A DB ACCESS inside the exec'd command: a DB driver/SQL token, or a `python -c` one-liner (which in an
+  // e2e spec is a DB probe). NOT a bare `uv`/`python`: `uv run uvicorn app.main:app` STARTS the app server
+  // (the legit Playwright webServer boot), which is not an out-of-band read.
+  const DB_IN_EXEC = /\bpsql\b|\bSessionLocal\b|\bsqlalchemy\b|\bpsycopg\b|SELECT\s|COUNT\s*\(/i;
+  // A server/app LAUNCH (uvicorn/gunicorn/app.main:app/--port/runserver) is not a DB read — exclude it so
+  // the webServer boot `spawn("uv", ["run", "uvicorn", "app.main:app", "--port", ...])` is NOT flagged.
+  const SERVER_SPAWN = /\buvicorn\b|\bgunicorn\b|app\.main:app|\b--port\b|\brunserver\b/i;
+  // A direct JS Postgres driver opened IN the spec (not the embedded python shell-out string, which the
+  // EXEC region already catches). node-postgres `new Pool/Client`, a bare `pg` require, knex, or a raw
+  // `createConnection(`.
+  const DIRECT_DB = /\bnew\s+(?:pg\.)?(?:Client|Pool)\s*\(|require\(\s*['"]pg['"]\s*\)|\bknex\s*\(|\bcreateConnection\s*\(/;
+  lines.forEach((l, i) => {
+    if (EXEC.test(l)) {
+      // The exec args (command, argv, the `-c` script) often span several lines — scan a small region.
+      const region = lines.slice(i, Math.min(lines.length, i + 8)).join("\n");
+      // `python -c <script>` is a DB probe even when the SQL lives in a referenced variable (the args
+      // region shows only `"python", "-c", code`): require python AND a `-c` flag.
+      const pyDashC = /\bpython\d?\b/i.test(region) && /["'`]-c["'`]/.test(region);
+      if ((DB_IN_EXEC.test(region) || pyDashC) && !SERVER_SPAWN.test(region)) out.add(i + 1);
+    }
+    if (DIRECT_DB.test(l)) out.add(i + 1);
+  });
+  return [...out].sort((a, b) => a - b);
+}
+
+const PY_INDENT = (s: string): number => s.length - s.replace(/^\s*/, "").length;
+
+/** The source of the Python `def` block starting at `defLine` — the def line plus every MORE-indented
+ *  line until the indentation returns to the def's own level (string-naive; fine for a heuristic). */
+function pyBlockBody(lines: string[], defLine: number): string {
+  const defIndent = PY_INDENT(lines[defLine]);
+  const out = [lines[defLine]];
+  for (let i = defLine + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.trim() === "") { out.push(l); continue; }
+    if (PY_INDENT(l) <= defIndent) break;
+    out.push(l);
+  }
+  return out.join("\n");
+}
+
+// A read through a (non-autocommit) ORM session that opens a transaction, and the hygiene calls that
+// close it. "session"-named receivers only, so a short-lived `with engine.connect() as c: c.execute(...)`
+// (auto-closed, no idle tx) is NOT flagged — that is exactly the resilient pattern.
+const PY_SESSION_READ = /\b\w*session\w*\s*\.\s*(?:execute|query|scalar|scalars|all|get|first|one|one_or_none)\s*\(/i;
+const PY_SESSION_HYGIENE = /\b\w*session\w*\s*\.\s*(?:commit|rollback|close)\s*\(|\bwith\b[^\n]*\bsession\b/i;
+const PY_MIGRATION_CALL = /\bcommand\s*\.\s*(?:upgrade|downgrade)\s*\(|\balembic\b[^\n]*\b(?:upgrade|downgrade)\b/;
+
+/** Local helpers that READ through a session and leave the transaction OPEN (no commit/rollback/close
+ *  in the helper body) — the `snapshot()` shape. A CALL to one before a migration leaves an idle tx, so
+ *  it counts as an open read. Mirrors confirmingHelperNames; crediting a helper that DOES roll back keeps
+ *  the detector from flagging the resilient form. */
+function idleReadHelperNames(lines: string[]): Set<string> {
+  const names = new Set<string>();
+  const DEF = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = DEF.exec(lines[i]);
+    if (!m) continue;
+    const body = pyBlockBody(lines, i);
+    if (PY_SESSION_READ.test(body) && !PY_SESSION_HYGIENE.test(body)) names.add(m[1]);
+  }
+  return names;
+}
+
+/**
+ * migration-idle-transaction (test-RESILIENCE family, Python). Within a `def test_*` body, an ORM
+ * session READ (inline, or via an idle-read helper like snapshot()) is left OPEN — no commit/rollback/
+ * close — when a slow Alembic DDL (`command.upgrade`/`command.downgrade`, or `alembic upgrade/downgrade`)
+ * then runs. The idle connection is killed by Postgres' idle_in_transaction_session_timeout, so the test
+ * fails on any migration slower than the timeout. Returns the 1-based line of each raced migration call.
+ * Pure: string-only. A read AFTER the migration, or one committed/rolled-back first, is not flagged.
+ */
+export function pyMigrationIdleTransaction(lines: string[]): number[] {
+  const out: number[] = [];
+  const idleHelpers = idleReadHelperNames(lines);
+  const HELPER_CALL = idleHelpers.size
+    ? new RegExp(`\\b(?:${[...idleHelpers].map(escapeRegExp).join("|")})\\s*\\(`)
+    : null;
+  const isRead = (l: string): boolean => PY_SESSION_READ.test(l) || (HELPER_CALL !== null && HELPER_CALL.test(l));
+  const TEST_DEF = /^\s*(?:async\s+)?def\s+(test_\w+)\s*\(/;
+  for (let d = 0; d < lines.length; d++) {
+    if (!TEST_DEF.test(lines[d])) continue;
+    const defIndent = PY_INDENT(lines[d]);
+    let openRead = false; // a session read's transaction is currently open (uncommitted)
+    for (let i = d + 1; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.trim() !== "" && PY_INDENT(l) <= defIndent) break; // end of this test function
+      if (PY_SESSION_HYGIENE.test(l)) openRead = false; // committed/rolled-back/closed first — resilient
+      if (isRead(l)) openRead = true; // a read opened/renewed the transaction
+      if (PY_MIGRATION_CALL.test(l) && openRead) { out.push(i + 1); openRead = false; } // raced the migration
+    }
+  }
+  return out;
+}
+
 /** Scan the project's test files for the authoring-smell catalog. */
 export function checkTestSmells(args: TestSmellArgs): TestSmellCleanResult {
   const testDirs = args.testDirs ?? DEFAULT_TEST_DIRS;
@@ -500,6 +783,31 @@ export function checkTestSmells(args: TestSmellArgs): TestSmellCleanResult {
       // A client COMPONENT test (`.test.tsx` under client/, NOT an e2e `.spec.ts`) — the no-mock rule
       // applies to these: they must hit the real backend over `/api`, not a stubbed data path.
       const isComponentTest = isJs && /\.test\.(ts|tsx|js|jsx|mjs)$/.test(file) && file.replace(/\\/g, "/").includes("/client/");
+
+      // Test-RESILIENCE family (file-level, Playwright `.spec.` only): a re-read-to-assert-
+      // persistence round-trip with no confirmed signal before the re-read, and fixed-duration
+      // (sleep-and-hope) waits. Both are non-resilient AUTHORING defects routed to the Navigator.
+      if (isJs && /\.spec\.(ts|tsx|js|jsx|mjs)$/.test(file)) {
+        for (const ln of e2eRereadWithoutConfirmation(lines)) {
+          push("e2e-reread-without-confirmation", rel, ln, lines[ln - 1] ?? "page.reload()");
+        }
+        for (const ln of e2eTimingDependentWait(lines)) {
+          push("e2e-timing-dependent-wait", rel, ln, lines[ln - 1] ?? "waitForTimeout(...)");
+        }
+        for (const ln of e2eOutOfBandDbRead(lines)) {
+          push("e2e-out-of-band-db-read", rel, ln, lines[ln - 1] ?? "execFileSync(... SELECT COUNT(*) ...)");
+        }
+      }
+
+      // Test-RESILIENCE family (Python): a migration round-trip test that holds a session read open
+      // across the slow Alembic DDL, so idle_in_transaction_session_timeout kills the connection. The
+      // detector requires BOTH a migration call and an open session read, so non-migration py tests
+      // never match. Routed to the Navigator RE-AUTHOR like the e2e resilience smells.
+      if (isPy) {
+        for (const ln of pyMigrationIdleTransaction(lines)) {
+          push("migration-idle-transaction", rel, ln, lines[ln - 1] ?? "command.upgrade(...)");
+        }
+      }
 
       // dropped-column-test-reference (file-level): a Python test that references a contract-dropped
       // column while doing NO downgrade in the file (so it runs at HEAD where the column is gone). A
@@ -673,13 +981,21 @@ export function checkTestSmells(args: TestSmellArgs): TestSmellCleanResult {
         }
       });
 
-      // migration-marker-presence (file level, Python): a schema-MUTATING migration
-      // test (downgrade and/or upgrade) without @pytest.mark.migration – without the
-      // isolation tag it runs on the SHARED verify DB and drops/alters its live
-      // schema for every other test in the suite (the F6/S1 T14 class). The marker
-      // routes it to its own ephemeral branch.
-      if (isPy && /command\.downgrade|alembic\s+downgrade|\.downgrade\(|downgrade\s+-1|run_downgrade/i.test(body) && !/pytest\.mark\.migration|mark\.migration/.test(body)) {
-        push("migration-marker-presence", rel, 1, "(file)", "a downgrade test without @pytest.mark.migration (drops schema on the shared verify DB)");
+      // migration-marker-presence (file level, Python): a schema-MUTATING migration test — a downgrade
+      // OR an upgrade/ALTER (e.g. `h.upgrade_head()` running an ADD COLUMN, the F6/S1 NFR8 T67 class) —
+      // without @pytest.mark.migration. Without the marker it runs in the MAIN `not migration` verify pass
+      // alongside the live app + its concurrent connections, so its DDL (ACCESS EXCLUSIVE) blocks on an
+      // open connection and HANGS to the 15-min verify SIGTERM (instead of running in its own isolated
+      // ephemeral-branch pass). The earlier regex caught only DOWNGRADEs, so an upgrade/ALTER test slipped
+      // the marker and deadlocked. conftest.py is EXCLUDED: its `command.upgrade("head")` is the per-test
+      // restore fixture, not a test.
+      if (
+        isPy &&
+        !file.endsWith("conftest.py") &&
+        /command\.(down|up)grade|alembic\s+(down|up)grade|\.downgrade\(|downgrade\s+-1|run_downgrade|run_upgrade|upgrade_head/i.test(body) &&
+        !/pytest\.mark\.migration|mark\.migration/.test(body)
+      ) {
+        push("migration-marker-presence", rel, 1, "(file)", "a schema-mutating migration test (downgrade OR upgrade/ALTER) without @pytest.mark.migration — runs in the main verify pass + deadlocks on a concurrent-connection lock");
       }
 
       // relative-migration-revision (file level, Python): a reversibility test that
@@ -699,6 +1015,42 @@ export function checkTestSmells(args: TestSmellArgs): TestSmellCleanResult {
           1,
           "(file)",
           `asserts ${col ? `'${col[1]}'` : "a named column"} absent after a relative 'downgrade -N' – pin the migration's own revision (down_revision + revision), not -N/head`,
+        );
+      }
+
+      // migration-creator-uniqueness (file level, Python): a test that LOCATES the migration creating a
+      // table by matching the BARE table name across migration sources and asserts exactly ONE match
+      // (`len(owners) == 1`). A later story that additively evolves the table (an index/constraint/FK
+      // migration — exactly what an additive migration + a reversible invariant permit) adds a SECOND
+      // migration naming it, so `len == 1` flips to `2 == 1` and goes perma-red on a correct app (the
+      // F2/S3 ix_stock_adjustments_* class — the same later-story-moves-the-target time-bomb as the
+      // relative `downgrade -N` smell above). Requires ALL of: (1) the file SCANS migration sources
+      // (walk_revisions / a versions|alembic|migrations dir + a file read); (2) a BARE string-literal
+      // containment finder (`if "<name>" in …read_text()`); (3) a `len(...) == 1` uniqueness assertion.
+      // EXEMPT: a finder keyed on the create op (`create_table(` anywhere — the correct shape, unique by
+      // construction) and an alembic single-head check (`get_heads()`/`heads` — that uniqueness is real).
+      // Driver-fixable (narrow the finder to the create op via assess-regression --fix), so it stays on
+      // the assess->repair path, NOT in AUTHOR_LAYER_TEST_SMELLS.
+      const scansMigrationSources =
+        /\b(?:walk_revisions|versions|alembic|migrations)\b/.test(body) &&
+        /\.read_text\(|\.read\(|\bopen\(|\.glob\(|\.rglob\(|\.iterdir\(|listdir\(/.test(body);
+      const bareNameFinder = /\bif\s+["'`]\w+["'`]\s+in\s+\w/.test(body);
+      const assertsLenOne =
+        /\blen\s*\([^\n]*\)\s*==\s*1\b/.test(body) || /assertEqual\s*\(\s*len\s*\([^\n]*\)\s*,\s*1\s*\)/.test(body);
+      // EXEMPT any finder that references the create op at all — as a call `op.create_table(TABLE)`
+      // OR as a string token `"create_table" in src`. The bare `\bcreate_table\b` token (NOT
+      // `create_table\s*\(`) is deliberate: the constant-safe fix keys on the STRING `"create_table"`,
+      // which has no `(` after it, so a `\(`-anchored exemption would FALSE-FLAG the correct fix.
+      const keysOnCreateOp = /\bcreate_table\b/.test(body);
+      const isSingleHeadCheck = /get_heads\s*\(|\bheads\b|branch_labels/.test(body);
+      if (isPy && scansMigrationSources && bareNameFinder && assertsLenOne && !keysOnCreateOp && !isSingleHeadCheck) {
+        const needle = body.match(/\bif\s+["'`](\w+)["'`]\s+in\s+\w/);
+        push(
+          "migration-creator-uniqueness",
+          rel,
+          1,
+          "(file)",
+          `asserts exactly one migration references ${needle ? `'${needle[1]}'` : "a table"} by BARE name (len == 1) – a later additive migration naming the same table breaks it; require BOTH "create_table" AND "${needle ? needle[1] : "<table>"}" in the source (constant-safe; a literal op.create_table("${needle ? needle[1] : "<table>"}") predicate matches ZERO files when the table name is a module constant)`,
         );
       }
 
@@ -734,7 +1086,7 @@ export function checkTestSmells(args: TestSmellArgs): TestSmellCleanResult {
         const hasFill = /\.fill\s*\(/.test(body);
         const hasSubmit =
           /getByRole\(\s*["']button["'][\s\S]{0,80}?\b(create|add|new|file|save|submit|register|record)\b/i.test(body) ||
-          /getByText\(\s*["'`\/][^)]{0,40}\b(create|add|new|file|save|submit|register)\b/i.test(body);
+          /getByText\(\s*["'`/][^)]{0,40}\b(create|add|new|file|save|submit|register)\b/i.test(body);
         const uniquenessSource = /randomUUID|crypto\b|Date\.now|\buuid\b|performance\.now|Math\.random|nanoid|new Date\(|getTime\(/i.test(body);
         if (hasFill && hasSubmit && !uniquenessSource) {
           push("fixed-key-e2e", rel, 1, "(file)", "a create-flow e2e spec with no per-run-unique key seed (crypto.randomUUID)");

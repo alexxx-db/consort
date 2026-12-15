@@ -24,12 +24,22 @@ import { LaneGraph } from "./LaneGraph";
 import { DrilldownPanel, TranscriptView, turnMetaFields, turnUrl, type TurnPayload } from "./DrilldownPanel";
 import { DriftBanner, EventTicker, FidelityBanner, modeFromUrl } from "./board-parts";
 import { FeatureStatusSection } from "./FeatureStatusSection";
+import { OrchestratorLane } from "./OrchestratorLane";
+import { ActivityDock } from "./ActivityDock";
 import type { DashboardState, StoryProgress } from "@/lib/types";
 import { focusOf } from "@/lib/reducer";
+import { guardedProjection, CARD_INPUTS, type CardId } from "@/lib/card-inputs";
 
 // Fixtures predate the `focus` field; derive it the same way the fold does so components that read
 // state.focus work, and so a test that overrides topology gets a focus matching that override.
-const withFocus = (s: DashboardState): DashboardState => ({ ...s, focus: focusOf(s) });
+const withFocus = (s: DashboardState): DashboardState => ({
+  ...s,
+  focus: focusOf({
+    topology: s.topology,
+    gateFocus: s.pendingGate ? { gate: s.pendingGate, status: "surfaced" } : null,
+    blockers: s.blockers,
+  }),
+});
 
 const fixture = (name: string): DashboardState =>
   withFocus(JSON.parse(readFileSync(join(__dirname, "..", "lib", "__fixtures__", name), "utf8")));
@@ -86,7 +96,7 @@ describe("render — WorkflowGraph", () => {
     const parked: DashboardState = {
       ...state,
       blockers: [],
-      focus: { kind: "gate", gate: "intake" },
+      focus: { kind: "gate", gate: "intake", status: "surfaced" },
       topology: { ...state.topology, activeNode: "intake" },
     };
     const markup = renderToStaticMarkup(<WorkflowGraph state={parked} />);
@@ -109,7 +119,11 @@ describe("render — WorkflowGraph", () => {
     const parked: DashboardState = {
       ...state,
       blockers: [],
-      focus: { kind: "gate", gate: "deploy" },
+      focus: { kind: "gate", gate: "deploy", status: "surfaced" },
+      // Awaiting the deploy gate means it is SURFACED, not approved — keep the fixture consistent with
+      // the focus so the awaited gate (and its feeding phase) glow in the gate colour, not the
+      // approved-at-rest slate (locusFocus derives the gate's status from the gate registry).
+      gates: state.gates.map((g) => (g.name === "deploy" ? { ...g, status: "surfaced" } : g)),
       topology: { ...state.topology, activeNode: null },
     };
     const markup = renderToStaticMarkup(<WorkflowGraph state={parked} />);
@@ -129,7 +143,8 @@ describe("render — WorkflowGraph shipped terminal", () => {
       ...state,
       blockers: [],
       focus: { kind: "step", lane: "deploy", step: "dp-merge" },
-      topology: { ...state.topology, activeNode: "promote" },
+      // The locus (what the spine colours by) reads the fold: the merge is the genuinely-running step.
+      topology: { ...state.topology, activeNode: "promote", laneCurrent: { lane: "deploy", step: "dp-merge" } },
     };
     const g = shippedGroup(renderToStaticMarkup(<WorkflowGraph state={merging} />));
     expect(g).toContain("Shipped · active now");
@@ -338,7 +353,7 @@ describe("render — LaneGraph", () => {
     expect(specStroke(idleApproved)).toBeNull();
 
     // Parked at the spec gate → purple, from the ONE focus.
-    const parked = renderToStaticMarkup(<LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "spec" } }} />);
+    const parked = renderToStaticMarkup(<LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "spec", status: "surfaced" } }} />);
     expect(specStroke(parked)).toBe("var(--status-gate)");
   });
 
@@ -353,7 +368,7 @@ describe("render — LaneGraph", () => {
 
     // Parked at the spec gate (focus): it pulses WHITE and wears a purple border.
     const parked = renderToStaticMarkup(
-      <LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "spec" } }} />,
+      <LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "spec", status: "surfaced" } }} />,
     );
     expect(backingRectFor(parked)).toContain("glowpulse"); // the live wait → pulses (SVG-visible glow)
     expect(backingRectFor(parked)).toContain("var(--text-strong)"); // glows WHITE, like the bubble cards
@@ -361,7 +376,7 @@ describe("render — LaneGraph", () => {
 
     // Spec gate still `open` but the drive is parked ELSEWHERE (acceptance): spec must NOT pulse.
     const elsewhere = renderToStaticMarkup(
-      <LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "acceptance" } }} />,
+      <LaneGraph state={{ ...state, gates: [{ name: "spec", status: "open" }], focus: { kind: "gate", gate: "acceptance", status: "surfaced" } }} />,
     );
     expect(backingRectFor(elsewhere)).not.toContain("glowpulse"); // open but not the live wait → quiet
 
@@ -370,6 +385,36 @@ describe("render — LaneGraph", () => {
       <LaneGraph state={{ ...state, gates: [{ name: "spec", status: "approved" }], focus: { kind: "idle" } }} />,
     );
     expect(backingRectFor(approved)).not.toContain("glowpulse"); // cleared → quiet, no pulse
+  });
+
+  it("never lights BOTH a role step and the gate step — the surface→approve reconcile window (B)", () => {
+    // After the last spec gate.surfaced, the end-of-design RECONCILE turn runs (navigator active) before
+    // the drive parks for approval. The playhead sits on the spec gate step (topology.laneGate="d-gate")
+    // while focus carries the running role (d-nav). The gate step must NOT also glow purple — only one
+    // thing lights at a time. It glows purple ONLY when the run is parked at it (focus=gate) or when the
+    // board is SCRUBBED onto that frame (replay). (Regression: "both the navigator and the approve gate
+    // were lit"; and the gate falsely lit during the live reconcile.)
+    const specGateTitle = (m: string): string => m.match(/<title>Spec gate[^<]*<\/title>/)?.[0] ?? "";
+    const base = { ...state, gates: [{ name: "spec", status: "open" as const }] };
+
+    // LIVE + active role turn (focus=step, laneGate on the gate step): the spec gate does NOT glow.
+    const live = renderToStaticMarkup(
+      <LaneGraph state={{ ...base, atLive: true, topology: { ...state.topology, laneGate: "d-gate" }, focus: { kind: "step", lane: "design", step: "d-nav" } }} />,
+    );
+    expect(specGateTitle(live)).not.toContain("gate current"); // gate quiet while the role runs
+
+    // PARKED at the spec gate (focus flips to the gate): it glows.
+    const parked = renderToStaticMarkup(
+      <LaneGraph state={{ ...base, atLive: true, topology: { ...state.topology, laneGate: null }, focus: { kind: "gate", gate: "spec", status: "surfaced" } }} />,
+    );
+    expect(specGateTitle(parked)).toContain("gate current");
+
+    // SCRUBBED onto the gate.surfaced frame (!atLive): the gate glows, replaying that moment, even
+    // though focus carries a role step.
+    const scrub = renderToStaticMarkup(
+      <LaneGraph state={{ ...base, atLive: false, topology: { ...state.topology, laneGate: "d-gate" }, focus: { kind: "step", lane: "design", step: "d-nav" } }} />,
+    );
+    expect(specGateTitle(scrub)).toContain("gate current");
   });
 
   it("renders the per-step 'model·effort·turns' metric on the step it credits (no cost)", () => {
@@ -407,10 +452,10 @@ describe("render — LaneGraph", () => {
     expect(markup).toContain("genuine"); // assess → raise-to-HIL
   });
 
-  it("a new build loop at b-red shows the later steps PENDING, not the prior loop's results", () => {
+  it("a new build loop at b-red glows ONLY b-red — the later steps stay base (no stale glow)", () => {
     // The reported bug: at the start of a new TDD loop (navigator red) the later cards (green/
-    // review/refactor) carried last cycle's turns. With reachedThisPass reset to just b-red, they
-    // must read pending — even though the monotonic laneSteps still lists them from the prior loop.
+    // review/refactor) carried last cycle's turns. In the binary model the running step (b-red) is the
+    // ONE glowing locus; every later step is base (idle), so no stale turn/metrics are shown for them.
     const markup = renderToStaticMarkup(
       renderLane(
         withTopology(
@@ -424,12 +469,12 @@ describe("render — LaneGraph", () => {
         ),
       ),
     );
-    // The later steps are pending (not done), so no stale turn/metrics are shown for them.
-    expect(markup).toContain("minimal honest code + verify (GREEN) · pending"); // b-green
-    expect(markup).toContain("review / assess · pending"); // b-review
-    expect(markup).toContain("refactor (structure) · pending"); // b-refactor
-    // ...and none of them read "done" this pass.
-    expect(markup).not.toContain("minimal honest code + verify (GREEN) · done");
+    // Only b-red glows (current); the later steps are base, never the prior loop's lit result.
+    expect(markup).toContain("write failing test (RED) · current"); // b-red is the locus
+    expect(markup).toContain("minimal honest code + verify (GREEN) · idle"); // b-green base
+    expect(markup).toContain("review / assess · idle"); // b-review base
+    expect(markup).toContain("refactor (structure) · idle"); // b-refactor base
+    expect(markup).not.toContain("minimal honest code + verify (GREEN) · current");
   });
 
   it("survives an empty board without throwing", () => {
@@ -449,13 +494,25 @@ describe("render — LaneGraph", () => {
 describe("render — Transport", () => {
   const noop = () => {};
 
-  it("renders RUNNING at the newest event", () => {
+  it("renders RUNNING at the newest event when a role step is running", () => {
     const markup = renderToStaticMarkup(
-      <Transport at={null} total={380} onChange={noop} playing={false} onPlayingChange={noop} speed={5} onSpeedChange={noop} atTimestamp="2026-08-04T15:09:36.000Z" />,
+      <Transport at={null} total={380} onChange={noop} playing={false} onPlayingChange={noop} speed={5} onSpeedChange={noop} atTimestamp="2026-08-04T15:09:36.000Z" running />,
     );
     expect(markup).toContain("RUNNING");
     expect(markup).not.toContain("REVIEWING");
+    expect(markup).not.toContain("PARKED");
     expect(markup).toMatchSnapshot();
+  });
+
+  it("renders PARKED at the newest event when the run is at rest (nothing running, nothing awaiting)", () => {
+    // A completed, all-approved phase / between drives: at the frontier but no step runs and no gate
+    // awaits — the honest state is at-rest, NOT RUNNING and NOT REVIEWING (we are at the edge).
+    const markup = renderToStaticMarkup(
+      <Transport at={null} total={380} onChange={noop} playing={false} onPlayingChange={noop} speed={5} onSpeedChange={noop} atTimestamp="2026-08-04T15:09:36.000Z" />,
+    );
+    expect(markup).toContain("PARKED");
+    expect(markup).not.toContain("RUNNING");
+    expect(markup).not.toContain("REVIEWING");
   });
 
   it("renders REVIEWING (not PAUSED — the run keeps going) when scrubbed back off the newest event", () => {
@@ -904,6 +961,69 @@ describe("render — DrilldownPanel", () => {
     expect(turnUrl(16, null, "app/a.ts")).toBe("/api/turn/16?file=app%2Fa.ts");
     // A path with a literal `&` must not be able to inject another parameter.
     expect(turnUrl(16, null, "a&mode=live.ts")).toBe("/api/turn/16?file=a%26mode%3Dlive.ts");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The card→inputs MAP, enforced dynamically. Every STATE-consuming card is rendered through
+// `guardedProjection(state, id)`: the guard throws the moment a card reads a DashboardState field it
+// did NOT declare in CARD_INPUTS, so this suite fails if a card's real usage drifts from its declared
+// `reads`. This is the backbone that stops a surface from quietly rendering a wrong-KIND value again.
+
+describe("card→inputs MAP — enforced (guardedProjection throws on undeclared reads)", () => {
+  const noop = () => {};
+  // render-state.json predates `runPosition`/`features`; supply them so orchestrator + the status
+  // rollup render far enough to exercise their reads. This never weakens the guard — it throws on the
+  // ACCESS of any undeclared field regardless of value.
+  const guardState: DashboardState = {
+    ...state,
+    runPosition: state.runPosition ?? { feature: state.feature, story: null, phase: state.phase, lane: state.lane, locus: { kind: "idle" } },
+    features: state.features ?? [],
+  };
+  const guard = (id: CardId) => guardedProjection(guardState, id);
+
+  // Each importable state-consuming card, rendered through its guard — the strongest check: the real
+  // component runs and throws if it touches any field outside its declared `reads`.
+  const stateCards: Record<string, () => string> = {
+    orchestrator: () => renderToStaticMarkup(<OrchestratorLane state={guard("orchestrator")} />),
+    workflowGraph: () => renderToStaticMarkup(<WorkflowGraph state={guard("workflowGraph")} />),
+    laneGraph: () => renderToStaticMarkup(<LaneGraph state={guard("laneGraph")} />),
+    activityDock: () => renderToStaticMarkup(<ActivityDock state={guard("activityDock")} timeline={null} lineAt={0} bottomOffset={58} height={300} onHeightChange={noop} />),
+    eventTicker: () => renderToStaticMarkup(<EventTicker state={guard("eventTicker")} />),
+    featureStatusSection: () => renderToStaticMarkup(<FeatureStatusSection state={guard("featureStatusSection")} pinned={null} onPin={noop} openStory={null} onOpenStory={noop} />),
+  };
+
+  for (const id of Object.keys(stateCards)) {
+    it(`${id} reads ONLY the fields it declared in CARD_INPUTS`, () => {
+      expect(stateCards[id]).not.toThrow();
+    });
+  }
+
+  // Header, CostBar and BuildLane (the run-vitals card) are declared INSIDE the Next route file
+  // app/page.tsx, which may export only `default` — Next's generated route types reject any other
+  // named export, so they can't be imported here to full-render. Their reads are grounded by grep and
+  // routed through cardState() at their mounts; here we at least prove every field they declare is
+  // readable through the guard (a declared read never throws), so the declared set stays self-consistent.
+  const pageLocalCards: Record<string, (keyof DashboardState)[]> = {
+    header: CARD_INPUTS.header.reads as (keyof DashboardState)[],
+    costBar: CARD_INPUTS.costBar.reads as (keyof DashboardState)[],
+    vitals: CARD_INPUTS.vitals.reads as (keyof DashboardState)[],
+  };
+  for (const [id, reads] of Object.entries(pageLocalCards)) {
+    it(`${id} (page-local): every declared read passes the guard`, () => {
+      const g = guard(id as CardId);
+      for (const key of reads) expect(() => g[key]).not.toThrow();
+    });
+  }
+
+  // The remaining cards receive page-SCOPED narrow props (not `state`), so they can't render a
+  // wrong-KIND field by construction; their CARD_INPUTS entry records the page-level derivation feeding
+  // them. Listed explicitly so a NEW card can't be silently left out of any path.
+  const pageDerivedCards = ["transport", "agentLogReplay", "driftBanner", "drilldownPanel", "storyTestsLightbox", "backlogPanel"] as const;
+
+  it("every CardId is guard-rendered, guard-checked (page-local), or an accounted-for page-derived card", () => {
+    const covered = new Set<string>([...Object.keys(stateCards), ...Object.keys(pageLocalCards), ...pageDerivedCards]);
+    expect([...covered].sort()).toEqual((Object.keys(CARD_INPUTS) as CardId[]).sort());
   });
 });
 

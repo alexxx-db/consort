@@ -9,11 +9,10 @@ import { dirname, join } from "path";
 import {
   pipelineJson,
   storiesDir as storiesDirOf,
-  acsDir as acsDirOf,
   featureSpecJson,
   featureSpecMd,
 } from "../../consort/config/consort-paths.js";
-import { featureDir, storyAcsConformanceReason, storyIndependenceForStoryReason, storyRequiresE2eReason, registeredBreakdownReason } from "../../consort/gates/gate-conformance-guard.js";
+import { featureDir, storyAcsConformanceReason, storyIndependenceForStoryReason, storyRequiresE2eReason, registeredBreakdownReason, featureCoverageReason } from "../../consort/gates/gate-conformance-guard.js";
 import { logGateApproved } from "../../consort/logging/gate-decision-log.js";
 import { withPipelineLock } from "../../consort/gates/gates-lock.js";
 
@@ -108,6 +107,27 @@ export interface StoryAcceptance {
   history: StoryAcceptanceHistoryEntry[];
 }
 
+// A surgical post-acceptance REPAIR, distinct from a revise. `revise` = "the design
+// was wrong" → full teardown (discard the experiment, reopen the gate, back to designing).
+// `repair` = "the design was right, close a gap additively" → the story STAYS accepted
+// (acceptance + experiment records preserved), and only the roles the gap needs run: the
+// test-strategist adds the missing test item(s), the driver RED→GREEN's just those tests
+// against the story's FEATURE branch (the experiment is already merged), then re-verify +
+// re-conformance. Used for an uncovered-invariant (the PI8 class), a cross-story regression,
+// or a late-found defect — the kit otherwise forced a destructive revise or off-lane
+// hand-authoring for these.
+export const STORY_REPAIR_GAPS = ["uncovered-invariant", "regression", "defect"] as const;
+export type StoryRepairGap = (typeof STORY_REPAIR_GAPS)[number];
+
+export interface StoryRepair {
+  gap: StoryRepairGap;
+  /** The specific thing to close, e.g. the invariant id "PI8-stock-records-survive-migration". */
+  detail?: string;
+  status: "pending" | "done";
+  at: string;
+  approver: string;
+}
+
 export interface StoryEntry {
   status: StoryStatus;
   /** The per-story spec gate; present once the story has been surfaced for review. */
@@ -116,6 +136,8 @@ export interface StoryEntry {
   experiment?: StoryExperiment;
   /** The PO's post-build accept/discard/revise decision. */
   acceptance?: StoryAcceptance;
+  /** An in-flight surgical repair (additive gap-close), preserving acceptance + experiment. */
+  repair?: StoryRepair;
 }
 
 export interface StoryPipeline {
@@ -324,54 +346,15 @@ export function completeActive(pipeline: StoryPipeline): string | null {
   return done;
 }
 
-// --- Per-story draft guard -------------------------------
-//
-// The design lane streams ONE story's acceptance criteria at a time: draft S's
-// ACs, surface S's gate, get it approved, THEN draft S+1. Nothing structural
-// used to enforce that, so the Spec Author could batch every story's ACs in a
-// single pass (observed repeatedly in live runs), which defeats the pipeline.
-// findBatchedDraftStories is the forcing function the gate CLI calls before
-// surfacing/approving a story: it returns every OTHER story that already has
-// ACs on disk while still un-gated (status `designing`, or not in the pipeline
-// at all). A non-empty result means the draft was batched; the CLI turns that
-// into a hard error so the run can't proceed until the draft is one-story-scoped.
-
-/** True when stories/<S>/acs/ holds at least one `*.json` AC artifact. */
-function storyHasAcceptanceCriteria(consortDir: string, featureId: string, storyId: string): boolean {
-  const acsDir = acsDirOf(consortDir, featureId, storyId);
-  if (!existsSync(acsDir)) return false;
-  return readdirSync(acsDir).some((f) => f.endsWith(".json"));
-}
-
-/**
- * Stories (other than `gatingStoryId`) that already have ACs on disk while
- * still un-gated, i.e. the Spec Author drafted more than the one story being
- * gated. A story legitimately has ACs once it is past `designing` (surfaced,
- * approved, building, ...); a story that has ACs while still `designing`, or
- * that has ACs without even being tracked in the pipeline, was drafted out of
- * turn. Scans the on-disk story dirs (not just pipeline.stories) so a batch
- * that never entered the pipeline is still caught. Returns the offending story
- * ids, sorted; empty when the draft is correctly scoped to one story.
- */
-export function findBatchedDraftStories(
-  consortDir: string,
-  featureId: string,
-  pipeline: StoryPipeline,
-  gatingStoryId: string,
-): string[] {
-  const storiesDir = storiesDirOf(consortDir, featureId);
-  if (!existsSync(storiesDir)) return [];
-  const offenders: string[] = [];
-  for (const storyId of readdirSync(storiesDir)) {
-    if (storyId === gatingStoryId) continue;
-    if (!storyHasAcceptanceCriteria(consortDir, featureId, storyId)) continue;
-    const status = pipeline.stories[storyId]?.status;
-    // `designing` = not yet surfaced for its gate; undefined = not even tracked.
-    // Either way ACs for it now means the draft ran ahead of the gate.
-    if (status === undefined || status === "designing") offenders.push(storyId);
-  }
-  return offenders.sort();
-}
+// A faithful Spec Author breakdown may front-load every story's acceptance criteria in one pass
+// rather than drafting them one story at a time. That is NOT a defect: the deterministic design
+// lane (nextDesignAction) iterates stories in breakdown order and surfaces + approves EACH story's
+// spec gate in turn regardless of whether its ACs already exist on disk — it only uses `hasAcs` to
+// decide whether to (re-)invoke the Spec Author, never to skip a gate. So the per-story human review
+// cadence is preserved either way. An earlier "per-story draft invariant" hard-failed the FIRST gate
+// whenever a later story already had ACs, which blocked a front-loaded breakdown for no correctness
+// gain; it has been removed. Divergent breakdowns (an invented story) are still caught by the
+// registration cross-check (registeredBreakdownReason) on this same approve path.
 
 // --- Per-story spec gate (phase 2b) -----------------------------
 
@@ -421,28 +404,10 @@ export function approveStoryGate(
   return pipeline;
 }
 
-/** The per-story-draft-invariant guidance, shared by every per-story spec-gate
- *  entry point (the `consort-pipeline` surface/approve-gate subcommands
- *  AND the human-facing `consort-approve-gate --story`), so all of them
- *  report a batched draft identically. */
-export function batchedDraftMessage(story: string, batched: string[]): string {
-  return (
-    `per-story draft invariant violated: ACs already exist for ${batched.join(", ")}, ` +
-    `but ${story} is the story being gated.\n` +
-    `The design lane drafts ONE story's acceptance criteria at a time ` +
-    `(draft -> surface -> approve), then moves to the next story. Drafting every ` +
-    `story's ACs in one pass defeats the streaming pipeline.\n` +
-    `Remove the out-of-turn ACs (keep only ${story}'s), invoke the Spec Author ` +
-    `once per story, and retry.`
-  );
-}
-
 /** The outcome of approving a per-story spec gate from disk. */
 export interface ApproveStoryGateOutcome {
   ok: boolean;
-  /** Out-of-turn stories whose ACs violate the per-story-draft invariant (ok=false). */
-  batched?: string[];
-  /** A non-invariant failure, e.g. the story is not in the pipeline (ok=false). */
+  /** A failure reason, e.g. the story is not in the pipeline or a divergent breakdown (ok=false). */
   error?: string;
   /** The resulting build queue after a successful approval (ok=true). */
   queue?: string[];
@@ -457,6 +422,26 @@ export interface ApproveStoryGateOutcome {
  * outcome (never throws for a known-story miss) so each caller formats its own
  * message + exit code.
  */
+/** True when approving `approvingStory` leaves EVERY feature-spec `stories[]` entry gated — i.e. this
+ *  approval completes the feature's design. (This story is counted as about-to-be-approved; all others
+ *  must already be gate `approved`.) Used to fire the feature-wide coverage check at design-complete.
+ *  False when feature-spec is missing/empty or any sibling is not yet approved (so it never fires early). */
+function featureDesignCompletedBy(
+  consortDir: string,
+  feature: string,
+  approvingStory: string,
+  pipeline: StoryPipeline,
+): boolean {
+  let stories: string[] = [];
+  try {
+    stories = (JSON.parse(readFileSync(featureSpecJson(consortDir, feature), "utf8")) as { stories?: string[] }).stories ?? [];
+  } catch {
+    return false;
+  }
+  if (stories.length === 0) return false;
+  return stories.every((s) => s === approvingStory || pipeline.stories[s]?.gate?.status === "approved");
+}
+
 export function approveStoryGateFromDisk(
   consortDir: string,
   feature: string,
@@ -464,8 +449,6 @@ export function approveStoryGateFromDisk(
   opts: { approver: string; at?: string; specHash?: string },
 ): ApproveStoryGateOutcome {
   const pipeline = readPipeline(consortDir, feature);
-  const batched = findBatchedDraftStories(consortDir, feature, pipeline, story);
-  if (batched.length > 0) return { ok: false, batched };
   // Pre-registered example: the derived story/AC breakdown must match
   // registration.json (fail-closed). This is a FEATURE-level check that must run
   // on the PER-STORY spec gate too — the path an interactive run actually gates
@@ -494,6 +477,18 @@ export function approveStoryGateFromDisk(
   // Fails at ITS OWN spec gate (fail-closed) rather than opening on a flattened backend-only spec.
   const e2eReason = storyRequiresE2eReason(featureDir(consortDir, feature), story);
   if (e2eReason) return { ok: false, error: e2eReason };
+  // F5/PI1 class: enforce FEATURE-WIDE persistence coverage + SHAPE (persistence/migration-reversible/
+  // transactional/distinct) at the gate that COMPLETES the feature's design — so an uncovered or
+  // mis-shaped invariant is caught HERE, at design, BEFORE build, not only at the post-build
+  // feature-complete backstop. Fires only when approving THIS story leaves every feature-spec story
+  // gated (all others already approved), so an early story is never blocked by a later story's
+  // not-yet-authored invariant; the feature-complete conformance guard still backstops anything that
+  // slips (e.g. stories approved out of order). Same "run the feature-wide check on the per-story
+  // approve path" fix the kit already applied to AC-conformance/independence/requires-e2e above.
+  if (featureDesignCompletedBy(consortDir, feature, story, pipeline)) {
+    const coverageReason = featureCoverageReason(consortDir, feature);
+    if (coverageReason) return { ok: false, error: coverageReason };
+  }
   // The mutation runs under the pipeline lock, re-reading the pipeline FRESH inside the critical
   // section (not the copy read above for validation): a plain write here races a concurrent writer
   // holding a stale whole-pipeline copy, whose write would drop this just-landed approval — the lost
@@ -713,6 +708,55 @@ export function reviseStory(
   }
   if (story.gate) story.gate = { status: "open", history: story.gate.history };
   setStoryStatus(pipeline, storyId, "designing");
+  freeLaneIfActive(pipeline, storyId);
+  return pipeline;
+}
+
+/**
+ * Surgically REPAIR an accepted/built story: record the gap, claim the single build lane for a
+ * minimal test-add cycle, and set the story `building` for that cycle — but PRESERVE the acceptance
+ * decision and the (merged) experiment record, unlike `reviseStory` which discards them and resets to
+ * `designing`. The drive routes a pending repair to the test-strategist (add the gap's test item) then
+ * the driver (RED→GREEN those tests against the feature branch), NOT a full design re-entry or an
+ * experiment re-cut. Preconditions: the story is `done` (accepted) or `awaiting-acceptance` and the
+ * lane is free. Throws otherwise.
+ */
+export function repairStory(
+  pipeline: StoryPipeline,
+  storyId: string,
+  opts: { gap: StoryRepairGap; detail?: string; approver: string; at: string },
+): StoryPipeline {
+  const story = pipeline.stories[storyId];
+  if (!story) throw new Error(`repairStory: story ${storyId} is not in the pipeline`);
+  if (story.status !== "done" && story.status !== "awaiting-acceptance") {
+    throw new Error(`repairStory: story ${storyId} is ${story.status}; only an accepted/built story (done|awaiting-acceptance) can be repaired (use reviseStory for an in-design story)`);
+  }
+  if (pipeline.build_active !== null && pipeline.build_active !== storyId) {
+    throw new Error(`repairStory: the build lane is busy on ${pipeline.build_active}; wait for it to free before repairing ${storyId}`);
+  }
+  story.repair = { gap: opts.gap, status: "pending", at: opts.at, approver: opts.approver, ...(opts.detail !== undefined ? { detail: opts.detail } : {}) };
+  // Claim the lane + run a build cycle for the repair. acceptance + experiment are LEFT INTACT: the
+  // PO's accept is not revoked, and the experiment stays `merged` (the repair runs against the feature
+  // branch where the merged code lives — no re-cut).
+  pipeline.build_active = storyId;
+  setStoryStatus(pipeline, storyId, "building");
+  return pipeline;
+}
+
+/**
+ * The repair cycle closed: mark the repair `done`, free the lane, and restore the story to `done`
+ * (the acceptance record was preserved throughout, so the story remains accepted — only a test was
+ * added). Throws when the story is unknown or carries no pending repair.
+ */
+export function completeRepair(pipeline: StoryPipeline, storyId: string, opts: { at: string }): StoryPipeline {
+  const story = pipeline.stories[storyId];
+  if (!story) throw new Error(`completeRepair: story ${storyId} is not in the pipeline`);
+  if (!story.repair || story.repair.status !== "pending") {
+    throw new Error(`completeRepair: story ${storyId} has no pending repair`);
+  }
+  story.repair.status = "done";
+  story.repair.at = opts.at;
+  setStoryStatus(pipeline, storyId, "done");
   freeLaneIfActive(pipeline, storyId);
   return pipeline;
 }

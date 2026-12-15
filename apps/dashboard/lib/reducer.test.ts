@@ -11,6 +11,7 @@ import {
 } from "./derive";
 import type { AgentLogEvent, SnapshotInputs } from "./types";
 import { GATE_ROLE_BY_KEY } from "./gates";
+import { foldViewOf, locusFocus } from "./card-state";
 
 function ev(
   event: string,
@@ -30,7 +31,9 @@ function ev(
 }
 
 // No-op snapshot: the fold's disk half supplies nothing, so these tests exercise purely
-// the event-derived half. `sessionAgeMs: Infinity` means "no session activity".
+// the event-derived half. `sessionAgeMs: Infinity` = no session activity; `driveAlive: false` =
+// the drive is STOPPED (at rest) — the default, since most focus tests assert an at-rest frontier.
+// Pass `driveAlive: true` for the RUNNING cases (drive alive → the role step holds focus).
 function snap(over: Partial<SnapshotInputs> = {}): SnapshotInputs {
   return {
     projectDir: "/tmp/proj",
@@ -38,6 +41,7 @@ function snap(over: Partial<SnapshotInputs> = {}): SnapshotInputs {
     status: null,
     handbacks: [],
     sessionAgeMs: Infinity,
+    driveAlive: false,
     pendingPermission: null,
     generatedAt: "2026-08-05T00:00:00.000Z",
     ...over,
@@ -66,6 +70,32 @@ describe("fold — topology", () => {
     expect(t.atTimestamp).toBe(RUN[RUN.length - 1].timestamp);
   });
 
+  it("an escalation.raised playhead CLEARS laneCurrent — the raising role's step must not stay lit AT the HIL", () => {
+    // REGRESSION (reported): a driver-green HIL. The failing GREEN turn ran (b-green), then raised to
+    // HIL. `escalation.raised` carries role=driver, so laneStepForEvent matches b-green — but a HITL
+    // boundary is NEVER the current running step (same as a gate.surfaced), so laneCurrent must be
+    // null and the HIL box glows from `focus`, not a stale b-green. Before the fix, laneCurrent stayed
+    // {lane:build, step:b-green} → currentLocus Rule 1 lit b-green instead of the HIL.
+    const run: AgentLogEvent[] = [
+      ev("phase.start", { phase: "green", story: "S1", feature_id: "F1" }, { role: "driver" }),
+      {
+        timestamp: "2026-07-31T20:00:01.000Z",
+        level: "error",
+        role: "driver",
+        event: "escalation.raised",
+        message: "genuine regression",
+        metadata: { source: "driver-green", story: "S1" },
+      },
+    ];
+    // With blockers supplied (the real run derives them from the log/next.json), focus resolves to the
+    // escalation and the HIL box lights; here we assert the ROOT this fix changes — laneCurrent is
+    // CLEARED, so no stale b-green can win over the HIL in currentLocus.
+    const s = fold(run, snap());
+    expect(s.topology.laneCurrent).toBeNull();
+    const withBlocker = fold(run, snap({ next: { state: { blockers: [{ source: "driver-green", reason: "genuine regression", story: "S1" }] } } as unknown as SnapshotInputs["next"] }));
+    expect(withBlocker.focus).toEqual({ kind: "escalation", step: "b-hil" });
+  });
+
   it("a surfaced (not-yet-approved) backlog gate parks the ONE focus on the backlog GATE, from the LOG", () => {
     // The backlog gate now emits gate.surfaced(gate:"backlog") from the kit like every other gate —
     // no next.json one-off. The pendingGate scan picks it up, the gate.surfaced playhead clears the
@@ -73,7 +103,7 @@ describe("fold — topology", () => {
     // single key that drives the gate node (backlog→p-req) + orchestrator + transport WAITING together.
     const withBacklogGate = fold([...RUN, ev("gate.surfaced", { gate: "backlog", subject: "sprint s1" })], snap());
     expect(withBacklogGate.topology.laneCurrent).toBeNull();
-    expect(withBacklogGate.focus).toEqual({ kind: "gate", gate: "backlog" });
+    expect(withBacklogGate.focus).toEqual({ kind: "gate", gate: "backlog", status: "surfaced" });
   });
 
   it("rewinds with the scrub position — it is pure timeline data", () => {
@@ -535,7 +565,11 @@ describe("focusOf — the ONE observation that drives every gate surface from on
   // WAITING/RAISED: gate → all glow purple + WAITING; escalation → all glow red + RAISED. Priority
   // is escalation > step > gate > idle, and a gate carries its key so the right node/bubble lights.
   const f = (laneCurrent: { lane: string; step: string } | null, pendingGate: string | null, blockers: unknown[]) =>
-    focusOf({ topology: { laneCurrent }, pendingGate, blockers } as Parameters<typeof focusOf>[0]);
+    focusOf({
+      topology: { laneCurrent },
+      gateFocus: pendingGate ? { gate: pendingGate, status: "surfaced" } : null,
+      blockers,
+    } as Parameters<typeof focusOf>[0]);
 
   it("escalation (an open blocker) outranks a running step and a pending gate → RAISED", () => {
     // A source-less blocker falls back to the lane the run is parked in (build → b-hil).
@@ -555,7 +589,7 @@ describe("focusOf — the ONE observation that drives every gate surface from on
     // → d-hil (was: step null, so NO lane flashed for a design-phase HIL).
     const focus = focusOf({
       topology: { laneCurrent: null, activeNode: "design" },
-      pendingGate: null,
+      gateFocus: null,
       blockers: [{ source: "smell:reflect-testlist-defect" }],
     } as Parameters<typeof focusOf>[0]);
     expect(focus).toEqual({ kind: "escalation", step: "d-hil" });
@@ -563,9 +597,25 @@ describe("focusOf — the ONE observation that drives every gate surface from on
   it("a running step outranks a lingering pending gate", () => {
     expect(f({ lane: "build", step: "b-green" }, "spec", [])).toEqual({ kind: "step", lane: "build", step: "b-green" });
   });
-  it("a parked gate carries its key when nothing is running → that gate's node + bubble + WAITING", () => {
-    expect(f(null, "spec", [])).toEqual({ kind: "gate", gate: "spec" });
-    expect(f(null, "backlog", [])).toEqual({ kind: "gate", gate: "backlog" });
+  it("a parked gate carries its key + status when nothing is running → that gate's node + bubble + WAITING", () => {
+    expect(f(null, "spec", [])).toEqual({ kind: "gate", gate: "spec", status: "surfaced" });
+    expect(f(null, "backlog", [])).toEqual({ kind: "gate", gate: "backlog", status: "surfaced" });
+  });
+  it("an APPROVED frontier gate is the locus (status approved) when nothing runs — the completed-phase focus, NOT the trailing step", () => {
+    const focus = focusOf({
+      topology: { laneCurrent: null, activeNode: null },
+      gateFocus: { gate: "spec", status: "approved" },
+      blockers: [],
+    } as Parameters<typeof focusOf>[0]);
+    expect(focus).toEqual({ kind: "gate", gate: "spec", status: "approved" });
+  });
+  it("a running step still outranks an approved frontier gate (a new loop glows the step, not the done gate)", () => {
+    const focus = focusOf({
+      topology: { laneCurrent: { lane: "build", step: "b-red" }, activeNode: null },
+      gateFocus: { gate: "spec", status: "approved" },
+      blockers: [],
+    } as Parameters<typeof focusOf>[0]);
+    expect(focus).toEqual({ kind: "step", lane: "build", step: "b-red" });
   });
   it("idle when nothing is parked or running", () => {
     expect(f(null, null, [])).toEqual({ kind: "idle" });
@@ -589,7 +639,7 @@ describe("batch /design does NOT bounce focus to a surfaced-but-unapproved spec 
     ev("phase.start", { phase: "design", feature_id: "F1" }, { role: "dba" }),
     ev("turn.usage", { cost_usd: 1, phase: "design" }, { role: "dba" }),
   ];
-  const active = (upTo: number) => fold(BATCH_DESIGN.slice(0, upTo), snap({ sessionAgeMs: 0 }));
+  const active = (upTo: number) => fold(BATCH_DESIGN.slice(0, upTo), snap({ driveAlive: true }));
 
   it("holds focus on the role step at a live-edge turn.usage (agent momentarily idle, gate open)", () => {
     // Last event = the architect's turn.usage: the agent just went idle but the run is live and the
@@ -607,10 +657,10 @@ describe("batch /design does NOT bounce focus to a surfaced-but-unapproved spec 
     expect(active(4).focus).toEqual({ kind: "step", lane: "design", step: "d-arch" });
   });
 
-  it("surfaces the spec gate once the drive goes quiet (session idle = parked) — the batch-approval HIL", () => {
-    // Same end-state, but the session has gone idle (no event for SESSION_ACTIVE_MS): the drive has
-    // stopped with the spec gate still open → it IS a park → the gate wins focus so the HIL shows.
-    expect(fold(BATCH_DESIGN, snap({ sessionAgeMs: Infinity })).focus).toEqual({ kind: "gate", gate: "spec" });
+  it("surfaces the spec gate once the drive has STOPPED (drive.pid gone = parked) — the batch-approval HIL", () => {
+    // Same end-state, but the drive has exited (driveAlive false): it stopped with the spec gate still
+    // open → it IS a park → the gate wins focus so the HIL shows.
+    expect(fold(BATCH_DESIGN, snap({ driveAlive: false })).focus).toEqual({ kind: "gate", gate: "spec", status: "surfaced" });
   });
 
   it("does NOT flash the purple gate while SCRUBBING back through the timeline", () => {
@@ -623,6 +673,127 @@ describe("batch /design does NOT bounce focus to a surfaced-but-unapproved spec 
     expect(fold(BATCH_DESIGN, snap(), 4).focus).toEqual({ kind: "step", lane: "design", step: "d-arch" }); // on the hand-off
     // ...but the gate NODE still lights on its own surfaced frame (independent of the WAITING focus).
     expect(fold(BATCH_DESIGN, snap(), 3).topology.laneGate).not.toBeNull();
+  });
+
+  it("next.json awaiting_human surfaces the frontier gate EVEN when drive.pid still probes alive", () => {
+    // The drive EXITS at a HIL gate, but `.consort/drive.pid` lingers and its pid can read ALIVE (not yet
+    // reaped, or recycled). next.json's own `awaiting_human` is the orchestrator's authoritative park
+    // signal, so a surfaced frontier gate must win focus even while the pid probes alive — otherwise the
+    // board holds the stale last role step (the "out of sync" bug).
+    const parkedNext = { feature: "F1", awaiting_human: true } as unknown as SnapshotInputs["next"];
+    expect(fold(BATCH_DESIGN, snap({ driveAlive: true, next: parkedNext })).focus).toEqual({
+      kind: "gate",
+      gate: "spec",
+      status: "surfaced",
+    });
+    // Sanity: WITHOUT awaiting_human the same alive-drive state still holds the role step (unchanged).
+    expect(fold(BATCH_DESIGN, snap({ driveAlive: true })).focus).toEqual({ kind: "step", lane: "design", step: "d-dba" });
+  });
+});
+
+describe("a HITL gate the drive has STOPPED at (drive.pid gone) wins focus immediately — not after a timer", () => {
+  // The acceptance gate is a genuine HITL park the instant it is reached: the drive EXITS ("re-run to
+  // continue"). But its pre-acceptance deploy/verify logs a big driver test-run AFTER the gate.surfaced,
+  // so the carried last step is `b-green`. The drive process itself (drive.pid gone) is the authoritative,
+  // immediate stop signal — mirrors the real stockflow-demo-f2 acceptance park (gate surfaced, then a
+  // full deploy-verify driver run after it, then the drive exits).
+  const ACCEPT: AgentLogEvent[] = [
+    ev("phase.start", { phase: "green", story: "S1", feature_id: "F1" }, { role: "driver" }),
+    ev("test.result", { status: "green" }, { role: "driver" }), // → carried last build step = b-green
+    ev("turn.usage", { phase: "green" }, { role: "driver" }), // close the driver turn → idle
+    ev("gate.surfaced", { gate: "acceptance", story: "S1" }, { role: "orchestrator" }), // unapproved
+    // deploy-verify runs AFTER the gate surfaces, then the drive EXITS to await acceptance:
+    ev("phase.start", { phase: "deploy" }, { role: "release-engineer" }),
+    ev("turn.usage", { phase: "deploy" }, { role: "release-engineer" }), // close the RE turn → idle
+    ev("deploy.verified", {}, { role: "release-engineer" }),
+    ev("phase.end", { phase: "deploy" }, { role: "release-engineer" }), // all agents idle now (parked)
+  ];
+
+  it("drive gone → the gate wins NOW (WAITING), even with the carried b-green step trailing it", () => {
+    expect(fold(ACCEPT, snap({ driveAlive: false })).focus).toEqual({ kind: "gate", gate: "acceptance", status: "surfaced" });
+  });
+
+  it("drive ALIVE → the role step still carries (b-green), NOT the gate — the inter-story-gap RUNNING case", () => {
+    // The drive is still alive (building the next story / provisioning), so even with the acceptance
+    // gate.surfaced trailing, the run is RUNNING: focus carries the last build step rather than flipping
+    // to the gate. This is the bug the drive-liveness signal fixes — a quiet-but-alive drive is not parked.
+    expect(fold(ACCEPT, snap({ driveAlive: true })).focus).toEqual({ kind: "step", lane: "build", step: "b-green" });
+  });
+
+  // The completed-phase case (the F1 bug): a gate surfaced then APPROVED, with a role turn that ran
+  // just before it (the trailing carried step), and the drive quiesced. The frontier gate is the
+  // locus at its REAL status ("approved") — NOT the stale last role step that masked it before.
+  const APPROVED_AT_REST: AgentLogEvent[] = [
+    ev("phase.start", { phase: "green", story: "S1", feature_id: "F1" }, { role: "driver" }),
+    ev("test.result", { status: "green" }, { role: "driver" }), // → carried last step = b-green
+    ev("turn.usage", { phase: "green" }, { role: "driver" }), // close the turn → idle
+    ev("gate.surfaced", { gate: "spec", story: "S1" }, { role: "orchestrator" }),
+    ev("gate.approved", { gate: "spec", story: "S1" }, { role: "product-owner" }), // the human approved
+  ];
+  it("an APPROVED frontier gate at rest (drive gone) is the locus (status approved = PARKED), NOT the trailing carried step", () => {
+    expect(fold(APPROVED_AT_REST, snap({ driveAlive: false })).focus).toEqual({
+      kind: "gate",
+      gate: "spec",
+      status: "approved",
+    });
+  });
+  it("while the drive is still ALIVE after the approval, the role step still carries (RUNNING, no premature PARKED)", () => {
+    // The approval landed but the drive is streaming on (alive — building the next story) → the frontier
+    // gate is not a rest yet; focus stays on the carried step until the drive actually exits. This is the
+    // PARKED-while-running bug: a live drive past an approved gate is RUNNING, not PARKED between stages.
+    expect(fold(APPROVED_AT_REST, snap({ driveAlive: true })).focus).toEqual({ kind: "step", lane: "build", step: "b-green" });
+  });
+});
+
+describe("fold surfaces driveAlive — the transport's RUNNING-vs-STOPPED split", () => {
+  // An OPEN role turn (phase.start, no close) with NO frontier gate: the focus is a live step EITHER
+  // way, so the only thing distinguishing the two is driveAlive — alive ⇒ RUNNING, gone ⇒ STOPPED (the
+  // drive exited mid-turn; the stockflow-6 "spec-author working for 666 min" case). page.tsx derives
+  // the transport's `running`/`stopped` props from exactly these two fields.
+  const MID_TURN: AgentLogEvent[] = [ev("phase.start", { phase: "green", story: "S1", feature_id: "F1" }, { role: "driver" })];
+  it("drive ALIVE on a running step → focus=step + driveAlive true (→ RUNNING)", () => {
+    const r = fold(MID_TURN, snap({ driveAlive: true }));
+    expect(r.focus.kind).toBe("step");
+    expect(r.driveAlive).toBe(true);
+  });
+  it("drive GONE mid-turn (no frontier gate) → focus still a step but driveAlive false (→ STOPPED, not RUNNING)", () => {
+    const r = fold(MID_TURN, snap({ driveAlive: false }));
+    expect(r.focus.kind).toBe("step");
+    expect(r.driveAlive).toBe(false);
+  });
+});
+
+describe("a STALE next.json does not freeze the top band on an old park (the 'top part is completely stale' bug)", () => {
+  // next.json is a STOP-STATE snapshot, rewritten only at gate stops; during an active run it LAGS the
+  // log. A drive restarted PAST a gate keeps building while next.json still reads the OLD park with
+  // awaiting_human:true. Trusting that stale flag froze the top band ("awaiting your decision") while the
+  // lane/timeline streamed the live build. The authoritative "superseded" signal: the newest LOG event is
+  // AFTER next.json's generated_at.
+  const BUILDING_PAST_GATE: AgentLogEvent[] = [
+    ev("gate.surfaced", { gate: "acceptance", story: "S3", feature_id: "F1" }, { role: "orchestrator", timestamp: "2026-11-22T02:00:00.000Z" }),
+    // the drive is now BUILDING the next story, PAST that gate — the newest event is well after it:
+    ev("phase.start", { phase: "green", story: "S4", feature_id: "F1" }, { role: "driver", timestamp: "2026-11-22T02:10:00.000Z" }),
+  ];
+  const mkNext = (generatedAt: string) =>
+    ({
+      feature: "F1",
+      generated_at: generatedAt,
+      awaiting_human: true,
+      state: { open_gates: ["acceptance"] },
+    }) as unknown as SnapshotInputs["next"];
+
+  it("SUPERSEDED snapshot + drive alive → the live build step holds the top, NOT the stale awaiting-human gate", () => {
+    // generated_at (02:05) is BEFORE the newest log event (02:10 build) → the snapshot is stale, its
+    // awaiting_human is NOT trusted, so the board stays on the running build rather than parking.
+    const r = fold(BUILDING_PAST_GATE, snap({ driveAlive: true, next: mkNext("2026-11-22T02:05:00.000Z") }));
+    expect(r.focus).toEqual({ kind: "step", lane: "build", step: "b-green" });
+  });
+
+  it("FRESH snapshot (written after the last log event) + awaiting_human → the gate parks, even with pid alive", () => {
+    // generated_at (02:15) is AFTER the newest log event (02:10) → a genuine park written last; the
+    // original "trust awaiting_human even in the brief pre-exit window" behavior is preserved.
+    const r = fold(BUILDING_PAST_GATE, snap({ driveAlive: true, next: mkNext("2026-11-22T02:15:00.000Z") }));
+    expect(r.focus).toEqual({ kind: "gate", gate: "acceptance", status: "surfaced" });
   });
 });
 
@@ -637,7 +808,7 @@ describe("a parked gate lights the REVIEWED agent's bubble (not the orchestrator
 
   it("deploy gate → the release-engineer bubble reads 'waiting'", () => {
     const s = fold([ev("gate.surfaced", { gate: "deploy" }, { role: "orchestrator" })], snap());
-    expect(s.focus).toEqual({ kind: "gate", gate: "deploy" });
+    expect(s.focus).toEqual({ kind: "gate", gate: "deploy", status: "surfaced" });
     expect(s.agents.find((a) => a.role === "release-engineer")?.status).toBe("waiting");
   });
 
@@ -1301,6 +1472,23 @@ describe("fold — pinning a feature (FeatureSwitcher)", () => {
     expect(fold(run, snap(), 2).features).toEqual([{ id: "F1", done: true, active: true }]);
   });
 
+  it("keeps a shipped feature done+inactive through a LATER feature's cross-feature test re-run", () => {
+    // A full-suite re-run during F2's deploy-verify emits `test.result` events stamped with F1's
+    // feature_id. Those must NOT reopen F1 (clear its done) or flip `active` back to it — test.result
+    // is not a position/work signal. Before the fix, F1 read done:false,active:true here.
+    const run = [
+      ev("phase.start", { phase: "propose", feature_id: "F1" }, { role: "spec-author" }),
+      ev("phase.end", { phase: "workflow", feature_id: "F1" }, { role: "orchestrator" }),
+      ev("phase.start", { phase: "build", feature_id: "F2", story: "S1" }, { role: "driver" }),
+      ev("test.result", { feature_id: "F1", story_id: "S1", test_id: "T1", status: "green" }, { role: "driver" }),
+      ev("phase.start", { phase: "deploy", feature_id: "F2" }, { role: "driver" }),
+    ];
+    expect(fold(run, snap()).features).toEqual([
+      { id: "F1", done: true, active: false },
+      { id: "F2", done: false, active: true },
+    ]);
+  });
+
   it("marks the switcher's active feature from the playhead, not just the last log id", () => {
     // Review finding: divergence was computed against playheadFeature but the header label read
     // the last-log-seen `active` flag; at the live edge next.json's feature can differ. The fold
@@ -1562,5 +1750,147 @@ describe("fold — lane at intake/plan is 'plan', not 'design'", () => {
     expect(s.lane).toBe("plan");
     // And no design phase reads in-progress with only intake events.
     expect(s.designPhases.every((p) => p.status === "not-started")).toBe(true);
+  });
+});
+
+// RunPosition — the one authoritative "where is the run", from drive-position events only. These
+// guard the whack-a-mole class the dashboard redesign closed: a feature's deploy-verify runs the
+// FULL merged suite, so earlier features' test.result events must never move the board's current
+// feature/story/phase/lane, and a frozen next.json must not force a stale "complete".
+describe("RunPosition (drive-position authority)", () => {
+  it("a merged-suite burst of earlier features' test.results does not move the run", () => {
+    const run = [
+      ev("phase.start", { phase: "green", story: "S9-stock-search", feature_id: "F9" }, { role: "driver" }),
+      // deploy-verify runs the merged suite: F2/F5 tests finish last, stamped with THEIR features.
+      ev("test.result", { story_id: "S2-x", test_id: "T1", status: "green", feature_id: "F2" }, { role: "release-engineer" }),
+      ev("test.result", { story_id: "S5-y", test_id: "T3", status: "green", feature_id: "F5" }, { role: "release-engineer" }),
+    ];
+    // next.json frozen at an EARLIER feature, phase "complete" — must be ignored.
+    const s = fold(run, snap({ driveAlive: true, next: { feature: "F7", state: { derived_phase: "complete" } } as any }));
+    expect(s.runPosition.feature).toBe("F9");
+    expect(s.feature).toBe("F9");
+    expect(s.runPosition.story).toBe("S9-stock-search");
+    expect(s.runPosition.phase).toBe("green");
+    expect(s.lane).toBe("build"); // NOT "complete" — frozen next.json names F7, not the live F9
+    const active = s.stories.find((st) => st.active);
+    expect(active?.feature).toBe("F9"); // never F2/F5
+    expect(active?.id).toBe("S9-stock-search");
+  });
+
+  it("trusts next.json derived_phase only when it names the live feature", () => {
+    const run = [ev("phase.start", { phase: "green", story: "S1", feature_id: "F9" }, { role: "driver" })];
+    // Names the live feature → snapshot trusted (derived_phase "complete" wins).
+    const sameFeat = fold(run, snap({ driveAlive: true, next: { feature: "F9", state: { derived_phase: "complete" } } as any }));
+    expect(sameFeat.lane).toBe("complete");
+    // Names a DIFFERENT (frozen) feature → ignored, lane follows the log's drive position.
+    const otherFeat = fold(run, snap({ driveAlive: true, next: { feature: "F8", state: { derived_phase: "complete" } } as any }));
+    expect(otherFeat.lane).toBe("build");
+  });
+
+  it("next.json terminal (primary_action.kind 'done') for the live feature reads as run-ended", () => {
+    // The workflow for the live feature ENDED, but its `derived_phase` is frozen at "build" and a
+    // stale/recycled drive.pid still probes alive. The terminal `primary_action.kind === "done"` is
+    // authoritative → lane complete, so a lingering pid can't pin a finished run on the Build lane.
+    const run = [ev("phase.start", { phase: "green", story: "S1", feature_id: "F9" }, { role: "driver" })];
+    const done = { feature: "F9", primary_action: { kind: "done" }, state: { derived_phase: "build" } } as any;
+    expect(fold(run, snap({ driveAlive: true, next: done })).lane).toBe("complete");
+    // Names a DIFFERENT (frozen) feature → ignored, lane follows the log's drive position.
+    const otherDone = { feature: "F8", primary_action: { kind: "done" }, state: { derived_phase: "build" } } as any;
+    expect(fold(run, snap({ driveAlive: true, next: otherDone })).lane).toBe("build");
+  });
+
+  it("a pin does not move the run position; a pinned past feature has no active story", () => {
+    const run = [
+      ev("phase.start", { phase: "green", story: "S1", feature_id: "F1" }, { role: "driver" }),
+      ev("gate.approved", { gate: "acceptance", story: "S1", feature_id: "F1" }, { role: "orchestrator" }),
+      ev("phase.start", { phase: "green", story: "S9", feature_id: "F9" }, { role: "driver" }),
+    ];
+    const s = fold(run, snap({ driveAlive: true }), undefined, "F1");
+    expect(s.pinnedFeature).toBe("F1");
+    expect(s.runPosition.feature).toBe("F9"); // run position unaffected by the pin
+    expect(s.stories.every((st) => !st.active)).toBe(true); // no active story in the pinned feature
+  });
+
+  it("orchestratorActivity.story is the run-position story, not a stale orchestrator event's", () => {
+    const run = [
+      ev("phase.start", { phase: "build", story: "S2", feature_id: "F9" }, { role: "orchestrator", message: "orchestrator START build S2" }),
+      ev("phase.start", { phase: "green", story: "S9", feature_id: "F9" }, { role: "driver" }),
+    ];
+    const s = fold(run, snap({ driveAlive: true }));
+    expect(s.runPosition.story).toBe("S9");
+    expect(s.orchestratorActivity?.story).toBe("S9"); // overridden to the run-position story
+  });
+});
+
+// Part C — the client folds the board to the scrubber IN REAL TIME: `useFoldedState`, when scrubbed,
+// runs THIS SAME pure `fold()` over the raw event log client-side (no /api/state round-trip), so the
+// board tracks the playhead every render of a drag. These tests exercise that exact path — fold the
+// real multi-feature corpus at a sweep of `at` values and assert the board the user would SEE at each
+// drag position is honest: the lit gate is one the playhead has actually reached (never a future
+// gate), approvals only grow within a feature, and the feature advances forward. The promote-lit-at-
+// the-deploy-gate bug is the canonical violation; it is reproduced end-to-end here on real data.
+describe("fold — scrub-follow: the client fold tracks the playhead (Part C)", () => {
+  // F1 ships at lines 206-212 of the corpus: deploy gate approved (206/207), then promote (211/212).
+  // `at` is an EXCLUSIVE event count, so `at=208` folds events[0..207] — deploy approved is in, promote
+  // is NOT yet. This is the exact window the "promote lit at the deploy gate" bug mis-rendered.
+  const AFTER_DEPLOY_BEFORE_PROMOTE = 208;
+  const AFTER_PROMOTE = 212;
+
+  it("at the deploy-approved playhead the promote gate is NOT yet approved (slice-scoped, end-to-end)", () => {
+    const events = readCorpus();
+    const s = fold(events, snap(), AFTER_DEPLOY_BEFORE_PROMOTE);
+    expect(s.feature).toBe("F1-stock-visibility"); // still F1 (F6's plan gate is event 243)
+    const approved = s.topology.approvedGatesAtPlayhead;
+    expect(approved).toContain("deploy"); // reached
+    expect(approved).not.toContain("promote"); // NOT reached at this playhead — the full-run leak
+  });
+
+  it("the lit locus at the deploy-approved playhead is NOT the promote gate", () => {
+    const events = readCorpus();
+    const locus = locusFocus(foldViewOf(fold(events, snap(), AFTER_DEPLOY_BEFORE_PROMOTE)));
+    // The bug lit promote (the run's furthest-approved gate) while the playhead sat at deploy. Whatever
+    // the locus IS (a deploy-lane step or the deploy gate), it must not be the promote gate.
+    expect(locus.kind === "gate" && locus.gate === "promote").toBe(false);
+  });
+
+  it("the promote gate DOES light once the playhead reaches its approval", () => {
+    const events = readCorpus();
+    const approved = fold(events, snap(), AFTER_PROMOTE).topology.approvedGatesAtPlayhead;
+    expect(approved).toContain("promote"); // the fix only SCOPES the leak; it does not hide a reached gate
+  });
+
+  it("across a full drag the board never lights a gate the playhead has not reached", () => {
+    // Walk the whole corpus the way a drag does — successive `at` values — and assert the board at each
+    // position is self-consistent: a lit gate is always one the playhead has ALREADY approved (or is a
+    // surfaced one at the playhead), never a future gate folded in from the full run.
+    const events = readCorpus();
+    for (let at = 1; at <= events.length; at += 7) {
+      const s = fold(events, snap(), at);
+      const v = foldViewOf(s);
+      const locus = locusFocus(v);
+      if (locus.kind === "gate" && locus.status === "approved") {
+        expect(v.approvedGates.has(locus.gate)).toBe(true); // a lit APPROVED gate is one in the slice
+      }
+      // No gate approved at the playhead may belong to a feature the playhead is past-scoping: the
+      // slice-scoped set is always a subset of the whole run's eventual approvals.
+      expect(s.topology.approvedGatesAtPlayhead.length).toBeLessThanOrEqual(6); // {intake,plan,spec,acceptance,deploy,promote}
+    }
+  });
+
+  it("the playhead feature only ever advances across the drag (F1 before F6, never back)", () => {
+    // The scrub-follow property the drag depends on: dragging forward never snaps the board to an
+    // earlier feature, and dragging back never jumps it ahead. First-seen order is F1 then F6.
+    const events = readCorpus();
+    const order = ["F1-stock-visibility", "F6-split-tracking-code"];
+    let maxRank = -1;
+    for (let at = 1; at <= events.length; at += 5) {
+      const f = fold(events, snap(), at).feature;
+      if (f == null) continue;
+      const rank = order.indexOf(f);
+      expect(rank).toBeGreaterThanOrEqual(0); // only the two real features ever appear
+      expect(rank).toBeGreaterThanOrEqual(maxRank); // monotonic non-decreasing — never snaps backward
+      maxRank = Math.max(maxRank, rank);
+    }
+    expect(maxRank).toBe(1); // the drag reached F6 by the live edge
   });
 });

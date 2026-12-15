@@ -14,16 +14,24 @@ This command launches the Consort (spec-first, test-driven) loop. First detect w
 
 Consort reports pseudonymous usage telemetry to its maintainers. The human MUST be told this in plain language the first time you run `/consort:start` for them – and be offered the Level-1 opt-out and the Level-2 opt-in – **here, where they can actually read it** (a stderr notice buried in a background drive is not a disclosure). Gate on the `acknowledged` flag, not on whether a config file exists.
 
-**Invoke the telemetry CLI via the PLUGIN's binary, NOT `./scripts/lk`.** This step runs BEFORE the Create/Resume branch, and on a fresh install (the Create path) there is no scaffolded `./scripts/lk` yet – so `./scripts/lk consort-telemetry …` silently FAILS and the human's answer is never persisted (exactly the "I chose Level 2 and it didn't stick" bug). The plugin always ships `dist/`, so resolve its binary dir once and use it for every call below (it writes the same home config `~/.config/consort/telemetry.json` regardless of any project). **`$CLAUDE_PLUGIN_ROOT` is NOT reliably exported into a tool shell** – so prefer it but fall back to the plugin cache:
+**Invoke the telemetry CLI via the PLUGIN's binary, NOT `./scripts/lk`.** This step runs BEFORE the Create/Resume branch, and on a fresh install (the Create path) there is no scaffolded `./scripts/lk` yet – so `./scripts/lk consort-telemetry …` silently FAILS and the human's answer is never persisted (exactly the "I chose Level 2 and it didn't stick" bug). The plugin checkout is SOURCE only – its built `dist/` comes from the npm package, not the git tree – so resolve the kit root once via the plugin's own resolver script and use it for every call below (it writes the same home config `~/.config/consort/telemetry.json` regardless of any project). **`$CLAUDE_PLUGIN_ROOT` is NOT reliably exported into a tool shell** – so find the plugin checkout (it always ships `scripts/`), then let the resolver print the kit root:
 ```bash
-# Resolve the plugin's shipped binary dir, robust to $CLAUDE_PLUGIN_ROOT being unset.
-CONSORT_ROOT="${CLAUDE_PLUGIN_ROOT:-}"
-if [ -z "$CONSORT_ROOT" ] || [ ! -d "$CONSORT_ROOT/dist" ]; then
-  # The plugin installs at ~/.claude/plugins/cache/databricks-solutions/consort/<version>/;
-  # after a plugin update the newest cached version is the running one.
-  CONSORT_ROOT="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/dist 2>/dev/null \
-    | sort -V | tail -1 | sed 's#/dist$##')"
+# Resolve the Consort KIT ROOT (the dir with dist/bin/...). The plugin checkout is
+# source-only; resolve-consort-root.sh fetches + caches the kit from the npm package
+# at the plugin's own version (the same version-keyed cache a scaffolded project's
+# ./scripts/lk uses). $CLAUDE_PLUGIN_ROOT is often unset in a tool shell, so find the
+# checkout first (it always ships scripts/), then let the resolver print the kit root.
+PLUGIN_DIR="${CLAUDE_PLUGIN_ROOT:-}"
+[ -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ] || PLUGIN_DIR="${LAKEBASE_KIT_DIR:-}"
+if [ ! -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ]; then
+  # Newest cached install that CARRIES the resolver (skip an older pre-resolver one).
+  PLUGIN_DIR="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/ 2>/dev/null \
+    | sort -rV | while IFS= read -r d; do d="${d%/}"; [ -f "$d/scripts/resolve-consort-root.sh" ] && { printf '%s\n' "$d"; break; }; done)"
 fi
+if [ ! -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ]; then
+  echo "consort: could not locate the plugin resolver – update the plugin (claude plugin update consort@databricks-solutions) or set LAKEBASE_KIT_DIR to a built checkout." >&2
+fi
+CONSORT_ROOT="$(CONSORT_PLUGIN_DIR="$PLUGIN_DIR" bash "$PLUGIN_DIR/scripts/resolve-consort-root.sh")"
 TCLI="node \"$CONSORT_ROOT/dist/bin/consort/telemetry.cli.js\""
 ```
 (Same `$CONSORT_ROOT` resolves `consort-watch` for the create relay in **B. Create** below.)
@@ -90,6 +98,8 @@ Drive the workflow through the **deterministic orchestrator** (`consort-drive`),
      - Built but not deployed/reviewed -> **`/deploy <feature-id> --target local`** (the working-software gate).
    - Need to explore an unknown first? **`/spike <slug> [--for <feature>]`** (throwaway, outside the loop).
    - Confirm the chosen step with the human, invoke that project-scaffolded command (it runs the deterministic driver, which spawns the role agents + pauses at gates), then loop.
+   - **NARRATION DISCIPLINE — one line per REAL event, never speculation (read this before relaying).** Say only what a signal has CONFIRMED, and say it once: a NEW `consort-watch` transition line (one line, e.g. `[architect] estimate done`), a gate read from `consort-next`, or the pid going gone. (1) A poll that shows nothing new ⇒ say NOTHING and poll again — never re-announce "running" / "approaching the gate" / "the lane has run" / "I'll surface it when it lands" a second time. (2) Those phrases are SPECULATION unless a transition or `consort-next` literally states them — do not narrate progress you have not read from a signal (no "the design lane is working through its roles", no "the test list opened"). (3) `drive-live.log` REPLAYS the whole run from the top, so a marker you ALREADY passed is NOT a new event — never re-report it, and never read a replayed old gate line as a fresh stop ("stale replay" churn). (4) The ONLY stop is the pid gone; the ONLY "human needed" is `consort-next` `awaiting_human:true`. A paragraph of status, or the same status twice, IS the defect — keep each relay to a single verified line, and when unsure, stay quiet and poll.
+   - **GATE ORIENTATION — orient a first-time user at each NEW gate TYPE, then get terse (progressive disclosure).** The `hil_prompt` states the decision; it is not an explanation. The FIRST time a given gate type appears in this project — intake, backlog, plan-lock, design/spec, build-review, deploy/acceptance — precede the prompt with ONE plain line: what just happened, what this gate decides, and what the choices do. E.g. *"The Spec Author proposed 4 features and the Architect sized them. This is the backlog gate — you pick which enter the sprint: approve all, drop some, or edit."* On every LATER gate of that same type, drop the orientation and surface just the prompt + choices — they have seen it. Teach once, then stay out of the way; keep the orientation to a sentence or two and never paste the whole workflow. (Track which gate types you have already oriented this session; when in doubt on a resume, a one-line reminder beats a wall of re-explanation.)
    - **Run the driver DETACHED, then relay it with short poll-once calls — do NOT run it foreground, and do NOT background it with `nohup … &`.** The driver streams `[drive] NNN dispatch <role> for <phase>` when each role starts and `[drive] <role> turn Ns` when it finishes. Two rules:
      1. **Launch with `--detach`, never `nohup`/`&`.** Run **`./scripts/lk consort-drive <flags> --detach`** — it re-launches the drive in its own session and returns at once with the child pid + watch command. This is the only launch that survives the turn ending; a `nohup … &`/`&` leaves the drive in the tool call's process group, which the harness SIGTERMs on return. The drive self-writes `.consort/drive-live.log` (do NOT redirect stderr to it).
      2. **To see each step live, relay POLL-ONCE with `consort-watch --since <cursor>` — the only foreground-safe way.** Each call returns immediately with the new transitions + a `[consort-watch] cursor=<N> status=…` trailer, then exits; narrate that batch and call again with the printed `<N>`:
@@ -182,19 +192,23 @@ The scaffolder runs from the plugin's installed binary; the first log line is `[
 
 After create, run `./scripts/lk --install` to cache this project's pinned kit — instant when the cache is already warm; if it downloads, say the kit cache is warming and narrate it.
 
+**Point the human at the model-tuning location once (after a successful scaffold, not before).** The create flow drops a short guide at `.lakebase/model-tuning.md` next to the project's `.lakebase/consort-config.json`; tell the human that is where they change which model/effort a given role or step runs on (per the Customize notes above), and that `./scripts/lk consort-agent-model --doctor` validates their picks against the kit's known models and names the closest replacement for any typo. Mention it in one line as part of the post-create relay; do not re-explain the whole scheme.
+
 Report only what the live log shows; don't narrate a step it hasn't reached.
 
-**Launch scaffolding from the plugin's OWN binary with `--detach`, and MONITOR it — NEVER foreground.** The plugin ships the scaffolder (`dist/bin/lakebase/create-project.cli.js`), so run THAT directly; do NOT `npx`-fetch the kit again to run create. `--detach` re-launches scaffolding in its own session and returns at once, capturing every step (`[doctor]`, `[Creating GitHub repository...]`, `[Creating Lakebase database …]`, `[Scaffolding project files...]`, `[Setting up CI auth …]`, `[Setting up the self-hosted CI runner …]`, `[Cutting staging tier …]`, `[Creating initial commit...]`, `[Project created successfully!]`) to a log. It is the only launch that survives the turn ending (a foreground call is killed; a plain `&` is reaped at turn-end) and lets you see each step live. **MONITOR it** with the canonical watch command (in the block below); do NOT hand-roll a poll loop. Narrate each step as it arrives, then relay the final `Next:` hint.
+**Launch scaffolding from the resolved kit binary with `--detach`, and MONITOR it — NEVER foreground.** The resolver (step 0) provides the scaffolder (`$CONSORT_ROOT/dist/bin/lakebase/create-project.cli.js`), so run THAT directly rather than `npx`-fetching the kit per call (the resolver caches it once). `--detach` re-launches scaffolding in its own session and returns at once, capturing every step (`[doctor]`, `[Creating GitHub repository...]`, `[Creating Lakebase database …]`, `[Scaffolding project files...]`, `[Setting up CI auth …]`, `[Setting up the self-hosted CI runner …]`, `[Cutting staging tier …]`, `[Creating initial commit...]`, `[Project created successfully!]`) to a log. It is the only launch that survives the turn ending (a foreground call is killed; a plain `&` is reaped at turn-end) and lets you see each step live. **MONITOR it** with the canonical watch command (in the block below); do NOT hand-roll a poll loop. Narrate each step as it arrives, then relay the final `Next:` hint.
 
 ```bash
-# Resolve the plugin's shipped binaries (create-project + consort-watch), robust to
-# $CLAUDE_PLUGIN_ROOT being unset in this tool shell (it usually is). Same resolver as
-# step 0. Each bash block is a fresh shell, so re-resolve here.
-CONSORT_ROOT="${CLAUDE_PLUGIN_ROOT:-}"
-if [ -z "$CONSORT_ROOT" ] || [ ! -d "$CONSORT_ROOT/dist" ]; then
-  CONSORT_ROOT="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/dist 2>/dev/null \
-    | sort -V | tail -1 | sed 's#/dist$##')"
+# Resolve the KIT ROOT (create-project + consort-watch live under dist/bin). Same
+# resolver as step 0; each bash block is a fresh shell, so re-resolve here. The plugin
+# checkout is source-only; the resolver fetches + caches the kit from npm once.
+PLUGIN_DIR="${CLAUDE_PLUGIN_ROOT:-}"
+[ -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ] || PLUGIN_DIR="${LAKEBASE_KIT_DIR:-}"
+if [ ! -f "$PLUGIN_DIR/scripts/resolve-consort-root.sh" ]; then
+  PLUGIN_DIR="$(ls -d "$HOME/.claude/plugins/cache/databricks-solutions/consort"/*/ 2>/dev/null \
+    | sort -rV | while IFS= read -r d; do d="${d%/}"; [ -f "$d/scripts/resolve-consort-root.sh" ] && { printf '%s\n' "$d"; break; }; done)"
 fi
+CONSORT_ROOT="$(CONSORT_PLUGIN_DIR="$PLUGIN_DIR" bash "$PLUGIN_DIR/scripts/resolve-consort-root.sh")"
 
 # Pin the scaffolded project's runtime kit to THIS plugin's version (immutable), so its
 # ./scripts/lk resolves the same release. Precedence: an explicit LAKEBASE_KIT_REF wins;
@@ -202,10 +216,10 @@ fi
 # OWN create binary already implies this version – set it explicitly so the pin is
 # unambiguous. (Stamp form below is enforced by tests/bdd/start-kit-pin.test.ts.)
 KIT_REF="${LAKEBASE_KIT_REF:-}"
-if [ -z "$KIT_REF" ] && [ -f "$CONSORT_ROOT/.claude-plugin/plugin.json" ]; then
-  KIT_REF="v$(node -p "require('$CONSORT_ROOT/.claude-plugin/plugin.json').version" 2>/dev/null || true)"
+if [ -z "$KIT_REF" ] && [ -f "$PLUGIN_DIR/.claude-plugin/plugin.json" ]; then
+  KIT_REF="v$(node -p "require('$PLUGIN_DIR/.claude-plugin/plugin.json').version" 2>/dev/null || true)"
 fi
-KIT_REF="${KIT_REF:-v0.4.31}"   # stamped at release; == package.json version (enforced by tests/bdd/start-kit-pin.test.ts)
+KIT_REF="${KIT_REF:-v0.4.60}"   # stamped at release; == package.json version (enforced by tests/bdd/start-kit-pin.test.ts)
 export LAKEBASE_KIT_REF="$KIT_REF"
 
 # Launch scaffolding DETACHED (own session): it prints the child pid + a live-log path

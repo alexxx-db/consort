@@ -438,6 +438,16 @@ describe("matchesStep", () => {
     expect(step("refactor")).toEqual({ lane: "build", step: "b-refactor" }); // structure refactor
   });
 
+  // A per-test result is routed by its PRODUCING role, not by status alone: the driver's build-cycle
+  // greens/reds light b-green/b-red, but the release-engineer's deploy-verify suite RE-RUN belongs to
+  // the deploy lane's Verify (dp-verify) — otherwise the deploy re-run lights the driver's build Green.
+  it("routes a test.result by producing role: driver -> build, release-engineer deploy-verify -> dp-verify", () => {
+    expect(laneStepForEvent(ev("test.result", "driver", { status: "green", story: "S1" }))).toEqual({ lane: "build", step: "b-green" });
+    expect(laneStepForEvent(ev("test.result", "driver", { status: "red", story: "S1" }))).toEqual({ lane: "build", step: "b-red" });
+    // the deploy-verify re-run (release-engineer) must NOT land on the build lane's driver Green
+    expect(laneStepForEvent(ev("test.result", "release-engineer", { status: "green", story: "S1" }))).toEqual({ lane: "deploy", step: "dp-verify" });
+  });
+
   it("ignores non-string metadata rather than coercing it", () => {
     expect(matchesStep({ role: "driver", phase: "green" }, ev("x", "driver", { phase: 7 }))).toBe(false);
     // a numeric buildMode is treated as absent, so phaseNot/buildModeNot don't exclude
@@ -448,6 +458,38 @@ describe("matchesStep", () => {
     const e: AgentLogEvent = { timestamp: "t", level: "info", role: "dba", event: "x", message: "" };
     expect(matchesStep({ role: "dba" }, e)).toBe(true);
     expect(matchesStep({ role: "dba", phase: "design" }, e)).toBe(false);
+  });
+});
+
+// The promote SCM ladder (prepare-pr -> wait-ci -> merge) carries no distinct event NAME — each
+// sub-step is told apart by the release-engineer's reasoning narration, scoped to phase=promote.
+// REGRESSION: dp-pr once used a catch-all (phaseAny:["promote"] + messageNotIncludes:["wait-ci",
+// "merge"]), so it swallowed the promote phase BOUNDARIES — a `phase.end promote` ("… END promote")
+// is phase=promote with neither token, so scrubbing onto the END-promote frame wrongly lit Prepare
+// PR. Each sub-step now keys on its OWN narration token; phase boundaries light no sub-step.
+describe("promote lane sub-steps key on their own narration, not phase boundaries", () => {
+  const evm = (event: string, role: string, message: string, metadata: Record<string, unknown> = {}): AgentLogEvent => ({
+    timestamp: "2026-08-05T12:00:00.000Z",
+    level: "info",
+    role,
+    event,
+    message,
+    metadata,
+  });
+  const re = (message: string) => evm("reasoning", "release-engineer", message, { phase: "promote" });
+
+  it("prepare-pr / wait-ci / merge narration (and their span-close) each light their OWN sub-step", () => {
+    expect(laneStepForEvent(re("release-engineer: prepare-pr"))).toEqual({ lane: "deploy", step: "dp-pr" });
+    expect(laneStepForEvent(re("release-engineer: prepare-pr complete"))).toEqual({ lane: "deploy", step: "dp-pr" });
+    expect(laneStepForEvent(re("release-engineer: wait-ci"))).toEqual({ lane: "deploy", step: "dp-ci" });
+    expect(laneStepForEvent(re("release-engineer: wait-ci complete"))).toEqual({ lane: "deploy", step: "dp-ci" });
+    expect(laneStepForEvent(re("release-engineer: merge"))).toEqual({ lane: "deploy", step: "dp-merge" });
+    expect(laneStepForEvent(re("release-engineer: merge complete"))).toEqual({ lane: "deploy", step: "dp-merge" });
+  });
+
+  it("a phase.end promote frame lights NO promote sub-step (regression: was Prepare PR)", () => {
+    const end = evm("phase.end", "release-engineer", "release-engineer END promote (complete)", { phase: "promote" });
+    expect(laneStepForEvent(end)?.step).not.toBe("dp-pr");
   });
 });
 
@@ -517,12 +559,14 @@ describe("laneProgress / passedNodes", () => {
     expect(p.current).toEqual({ lane: "build", step: "b-green" });
   });
 
-  it("current follows the event AT the playhead, not the last match", () => {
-    // fold through the unmatched orchestrator handoff: nothing is current
+  it("current STAYS on the last turn's step across a between-turns handoff (no flicker to null)", () => {
+    // A handoff between turns carries the FINISHED turn's identity (role+phase+buildMode) forward, so
+    // the locus holds on that turn's step until the NEXT phase.start — rather than blinking to null on
+    // the orchestrator handoff. (The glow is the current turn; a handoff is not a new turn.)
     const withTrailingNoise = [...events, ev("handoff", "orchestrator", { phase: "design" })];
     const p = laneProgress(withTrailingNoise);
-    expect(p.current).toBeNull();
-    // but the reached set is unchanged
+    expect(p.current).toEqual({ lane: "build", step: "b-green" }); // holds on the driver's green turn
+    // the reached set is unchanged — the handoff itself maps to no step
     expect([...p.done.build]).toEqual(["b-red", "b-green"]);
   });
 
@@ -1406,5 +1450,28 @@ describe("topology — reachedThisPass (pass-scoped traversal)", () => {
     const reached = reachedThisPass([...cycle1, red], 3);
     expect([...reached].sort()).toEqual(["b-green", "b-red", "b-review"]);
     expect(reached.has("b-refactor")).toBe(false);
+  });
+
+  it("RESETS build + deploy at an experiment.cut so the prior story's verify stops reading reached", () => {
+    // S1 ran a full build cycle THEN a deploy-verify; an experiment.cut opens S2's build pass. In the
+    // gap between the cut and S2's first navigator-red, the prior deploy's dp-verify must NOT linger
+    // reached — that was the "verify card lit at the experiment cut, next step navigator-red" bug.
+    const verify = ev("test.result", "release-engineer", { status: "green", story: "S1" }); // dp-verify
+    const cut = ev("experiment.cut", "orchestrator", {});
+    const atCut = reachedThisPass([...cycle1, verify, cut]);
+    expect(atCut.has("dp-verify")).toBe(false);
+    expect(atCut.has("b-green")).toBe(false);
+    expect(atCut.has("b-red")).toBe(false);
+    // The next navigator-red re-opens the build lane fresh for the new story.
+    const afterRed = reachedThisPass([...cycle1, verify, cut, red]);
+    expect([...afterRed]).toEqual(["b-red"]);
+  });
+
+  it("an experiment.cut does NOT reset upstream design — a design step stays reached across the cut", () => {
+    const dSpec = ev("phase.start", "spec-author", { phase: "design" }); // d-spec
+    const cut = ev("experiment.cut", "orchestrator", {});
+    const reached = reachedThisPass([dSpec, ...cycle1, cut]);
+    expect(reached.has("d-spec")).toBe(true); // upstream design is behind the frontier, untouched by the cut
+    expect(reached.has("b-green")).toBe(false); // build cleared at the cut
   });
 });
